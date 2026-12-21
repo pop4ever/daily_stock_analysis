@@ -47,12 +47,23 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v5
       
-      - name: 设置 Python 环境
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-          cache: 'pip'
-      
+      - name: 准备 Python 环境
+        # self-hosted runner 上不用 actions/setup-python：它会从 github.com 下载 Python 发行版，
+        # 本机直连不稳。直接用系统 Python 建一个常驻 venv（$HOME/dsa-venv），跨次复用。
+        run: |
+          VENV="$HOME/dsa-venv"
+          # launchd 起的 runner PATH 很窄，Homebrew 路径要显式试
+          for c in /opt/homebrew/bin/python3.11 /usr/local/bin/python3.11 "$(command -v python3.11 || true)"; do
+            if [ -n "$c" ] && [ -x "$c" ]; then PY_BIN="$c"; break; fi
+          done
+          if [ -z "${PY_BIN:-}" ]; then echo "❌ 找不到 python3.11"; exit 1; fi
+          if [ ! -x "$VENV/bin/python" ]; then
+            echo "🛠️ 创建 venv: $VENV (用 $PY_BIN)"
+            "$PY_BIN" -m venv "$VENV"
+          fi
+          echo "$VENV/bin" >> "$GITHUB_PATH"
+          echo "python -> $VENV/bin/python ($("$VENV/bin/python" -V))"
+
       - name: 安装依赖
         run: |
           pip install --upgrade pip
