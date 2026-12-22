@@ -332,3 +332,35 @@ analyzer 的 JSON schema，走 formatter 层）。Phase 1 的 3 天验收（pric
 
 **未做**：真·盘中即时（push 模型，15 分钟一次或常驻监听）——当前粒度是每小时一轮。
 想更密就改 cron（如 `*/30 2-7 * * 1-5`），去重已能扛住重复触发。
+
+
+## 14. 🔴 事故复盘：事件卡片从未到过飞书（2026-12-22 夜，用户发现）
+
+**症状**：连续 4 轮 Actions 运行日志都是 `Sent merged notification` + 5 条
+`Feishu Webhook message sent success`，artifact 里 `event_context_*.md` 也齐全，
+但用户飞书群里**根本没有事件卡片**（截图只有 5 张个股卡）。
+
+**根因**（实测坐实，非推断）：飞书发送走 `viewmodel → build_feishu_cards_v2()`，
+渲染器**只读 viewmodel 的结构字段**；事件块当时是拼进 `combined_content`，
+而 `combined_content` 只作为 `viewmodel.markdown_fallback` 存在——实测把哨兵字符串
+放进 `markdown_fallback` 渲染，卡片里搜不到（`tests/test_event_modules.py::
+test_feishu_card_drops_markdown_fallback_regression` 已钉住）。`markdown_fallback`
+唯一的消费者是 `email_sender.py:174`，所以邮件里有、飞书里没有。
+
+**我的取证错在哪**（写进 `verify-your-own-fix` 的同类）：
+验收拿的是「产物文件里有 + 日志说 sent」，两者都不构成「群里出现了这段文字」的证据。
+尤其日志那行 `Sent merged notification` 是**合并发送整体成功**，与卡片内容无关。
+
+**修法**：事件块改为**单独先发一条消息**（不带 viewmodel → 走 markdown 卡片路径），
+个股仪表盘继续走 Card 2.0。顺带把去重指纹改成**由事件卡片自身发送结果决定**：
+卡片发送失败就不记指纹，下一轮 probe 自动重试（宁可重推不可漏推）。
+
+**新验收（真·端到端）**：本地起假飞书 webhook 抓实际 HTTP 载荷
+（`/tmp/fake_feishu.py`，落盘 `/tmp/feishu-captures.jsonl`），6 条载荷逐条核：
+```
+#1 interactive 事件新闻=True 事件标的=True | 🎯 事件驱动选股      ← 事件卡在最前
+#2 interactive 事件新闻=False              | 燧原科技-U (688801) · 1/5
+#3-#6                                      | 寒武纪 / 海光信息 / 沐曦 / 摩尔线程
+```
+判据是**载荷正文**，不是日志。runner 日志也补了可 grep 的实证行：
+`[event] 事件卡片已单独推送…｜N bytes｜来源=…｜标题=…`。

@@ -1604,10 +1604,38 @@ def run_full_analysis(
 
         # Issue #190: 合并推送（个股+大盘复盘）
         if merge_notification and (results or market_report) and not args.no_notify:
-            parts = []
+            # 🔴 事件块必须**单独发一条**，不能塞进 combined_content：飞书走的是
+            # viewmodel → Card JSON 2.0 渲染（build_feishu_cards_v2），它只渲染
+            # viewmodel 的结构字段，combined_content 仅作为 markdown_fallback 给
+            # 邮件用——2026-12-22 实测：事件块在飞书里根本没出现，就是这个原因。
             if event_ctx is not None:
                 from src.event.api import event_context_markdown
-                parts.append(event_context_markdown(event_ctx))
+                from src.event.state import mark_pushed
+                try:
+                    event_md = event_context_markdown(event_ctx)
+                except Exception as ev_exc:  # 渲染失败不影响仪表盘推送
+                    logger.warning("[event] 事件卡片渲染失败: %s", ev_exc)
+                    event_md = ""
+                if event_md:
+                    if pipeline.notifier.is_available() and pipeline.notifier.send(
+                        event_md, route_type="report",
+                    ):
+                        _news0 = (event_ctx['event'].get('news_items') or [{}])[0]
+                        logger.info(
+                            "[event] 事件卡片已单独推送（先于个股仪表盘）｜%d bytes｜来源=%s｜标题=%s",
+                            len(event_md.encode('utf-8')),
+                            "/".join(_news0.get('sources', []) or ['-']),
+                            str(_news0.get('title', '-'))[:60],
+                        )
+                        if event_fp:
+                            mark_pushed(event_ctx['event'])
+                            logger.info("[event] 已记录推送指纹: %s", event_fp)
+                            _event_fp_marked[0] = True
+                    else:
+                        # 不记指纹 → 下一轮 probe 会重试这个事件（宁可重推不可漏推）
+                        logger.warning("[event] 事件卡片推送失败，本轮不记指纹（下轮重试）")
+
+            parts = []
             if market_report:
                 parts.append(f"# 📈 大盘复盘\n\n{market_report}")
             if results:
@@ -1665,16 +1693,11 @@ def run_full_analysis(
                             merged_send_kwargs["viewmodel"] = market_review_vm
                     if pipeline.notifier.send(combined_content, **merged_send_kwargs):
                         logger.info("Sent merged notification (stocks + market review)")
-                        if event_fp:
-                            from src.event.state import mark_pushed
-                            mark_pushed(event_ctx['event'])
-                            logger.info("[event] 已记录推送指纹: %s", event_fp)
-                            _event_fp_marked[0] = True
                     else:
                         logger.warning("Failed to send merged notification")
 
-        # 事件指纹兜底：非合并推送路径（single-notify / 单股推送）也要记，
-        # 否则盘中探测每小时会把同一事件重复推一遍。
+        # 事件指纹兜底：事件卡片没发出去（未进合并分支，如 single-notify /
+        # 无可用渠道）但个股确实推送了 → 仍要记，否则盘中探测每小时重复推同一事件。
         if (event_fp and not _event_fp_marked[0]
                 and not getattr(args, 'no_notify', False)
                 and not getattr(args, 'dry_run', False)

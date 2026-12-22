@@ -331,3 +331,25 @@ def test_state_fuzzy_dedup_title_and_summary(tmp_path):
     assert is_pushed(ev2, str(p)) is True     # 首条标题相同 → 指纹命中
     assert is_pushed(ev2b, str(p)) is True    # 标题换了 → 摘要相似度 0.66 兜底
     assert is_pushed(ev3, str(p)) is False    # 别的事件不受影响
+
+
+def test_feishu_card_drops_markdown_fallback_regression():
+    """回归锁：飞书 Card 2.0 只渲染 viewmodel 结构字段，markdown_fallback 会被丢弃。
+
+    2026-12-22 事故：事件块被塞进 combined_content（=viewmodel.markdown_fallback），
+    日志报 "Sent merged notification"、artifact 里事件 markdown 也齐全，但飞书群里
+    根本没有事件卡片——本测试钉住这个坑，事件块必须独立发一条消息。
+    """
+    from src.services.feishu_card_builder import build_feishu_cards_v2
+    from src.services.report_viewmodel import DashboardReportViewModel
+
+    vm = DashboardReportViewModel(
+        report_date="2026-12-22", generated_at="20:54", report_language="zh",
+        title="个股决策仪表盘", single_stock=False, summary_only=False,
+        total=1, buy_count=0, hold_count=1, sell_count=0, alert_count=0,
+        stocks=(), market_status_line="", models_used=(), disclaimer="测试",
+        markdown_fallback="SENTINEL_事件新闻_绝不该出现在卡片里",
+    )
+    cards = build_feishu_cards_v2(
+        vm, web_url="https://open.feishu.cn/hook/x", keyword="股票", max_card_bytes=30000)
+    assert cards and "SENTINEL_事件新闻" not in str(cards)
