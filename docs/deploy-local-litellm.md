@@ -145,10 +145,40 @@ cd ~/actions-runner && ./svc.sh stop && ./svc.sh uninstall
    但每只仍打 `[LLM Call]`）→ 重跑全表等于再花一遍全量调用，所以只补失败清单。
 3. **补跑必须 `--no-notify`**，否则一份仪表盘被推两次。
 
-另外：同一天的 `logs/stock_analysis_*.log` 是**追加**写的（workspace 不整份清），
-所以补跑用「步骤开始前的字节偏移」切出本轮日志再 grep，不能整份文件当本轮证据——
-否则会把上一轮失败的股票又抱出来重跑。这段逻辑在 bash 3.2（macOS 自带）下测过三种场景：
-有失败、零失败、失败代码不在 STOCK_LIST、以及失败行属于同一天更早的一轮。
+补跑用「步骤开始前的字节偏移」切出本轮日志再 grep，不能整份文件当本轮证据。
+**但追加的原因不是「跳 run」，而是同一 run 内的第二次 `main.py`。**实测（2026-12-22）：
+14:47:12 首轮写 `Succeeded: 3, failed: 2`，14:54:59 补跑**追写到同一个文件**
+`Succeeded: 1, failed: 1`；整份 grep 会把补跑轮的失败当成本轮失败，有第三轮就滚着抱回去。
+而**跳 run 不追加**：11:36 那轮的日志在 14:31 那轮里已不存在（`actions/checkout` 默认 `clean: true`
+会把 untracked 的 `logs/`、`reports/` 清掉，靠「创建必要目录」步骤重建）。
+——曾写过「同一天的 log 是追加写的（workspace 不整份清）」，那句是错的：做法（偏移切日志）保留，
+理由以本段为准。这段逻辑在 bash 3.2（macOS 自带）下测过四种场景：
+有失败、零失败（不调补跑）、失败代码不在 STOCK_LIST、以及失败行写在步骤起点之前。
+
+端到端实跑（2026-12-22 14:31 CST 那轮，含飞书推送）：
+
+| 时刻 | 事件 |
+|---|---|
+| 14:47:12 | 首轮 `Succeeded: 3, failed: 2`（TSLA、NVDA 挂） |
+| 14:47:13/15/16 | 飞书 3 条全 `sent successfully`（22.6 KB 报告分 3 片） |
+| 14:47:19 | 首轮报告备份为 `reports_retry/round1_*` |
+| 14:54:59 | 补跑 `Succeeded: 1, failed: 1` → `round2_*` 写出 |
+| — | 14:47:16 之后直到 14:55 作业结束再无一节 `Feishu Webhook` 日志 → `--no-notify` 实测不重复推送 |
+
+## 飞书（自定义机器人 webhook）
+
+接线：Secret `FEISHU_WEBHOOK_URL` + `FEISHU_WEBHOOK_SECRET`（已开签名校验）。
+签名 = `base64(HMAC-SHA256(key="{timestamp}\n{secret}", msg=""))`，`timestamp` 单位秒且距发送 ≤ 1h
+（→ runner 系统时间飘了会报 `19021`）。
+
+- 飞书硬限制：**单个请求体 ≤ 20 KB**；自定义机器人频率 100 次/分钟、5 次/秒，官方建议避开整点/半点。
+- 日报全文实测 22,636 字节 → 上游 `FEISHU_MAX_BYTES` 默认 20000 贴着 20480 天花板，
+  workflow 已把默认值改成 **18000**（实测分 3 条，均成功）。
+- 想少收几条：`REPORT_SUMMARY_ONLY=true`（只推摘要，全文仍在 artifact）。
+  注：`FEISHU_SEND_AS_FILE` 在 webhook 路径上是**死变量**（`_feishu_send_as_file` 在
+  `feishu_sender.py` 里只赋值不引用），配了也没用。
+- 添加入口只在**飞书桌面客户端**：群设置 → 群机器人 → 添加机器人 → 自定义机器人；
+  网页版与手机端无此选项。
 
 ## 丢股实测记录（2026-12-22）
 
