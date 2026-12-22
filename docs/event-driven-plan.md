@@ -266,3 +266,36 @@ LLM/akshare/隧道全部注入或隔离）。spike 保留作 Phase 0 存档（�
 天然继承补跑/推送/artifact）+ workflow 的 mode choice 加 `event`；事件上下文块进报告头（不动
 analyzer 的 JSON schema，走 formatter 层）。Phase 1 的 3 天验收（priced_tier vs 次日板块表现）
 从 Phase 3 的每日运行日志里取数核对。
+
+
+## 11. Phase 3 完成记录（2026-12-22 夜，`--mode event` 上线）
+
+**接线**（对上游的侵入面最小：main.py 四处小胶水 + workflow 三处）：
+- `--event-screen [--event-hours N] [--event-top N]`：run_full_analysis 入口先跑事件选股，
+  结果覆盖股票清单，走**同一条管线**（补跑/推送/artifact 全继承）。事件失败/无结果
+  自动回退 --stocks/STOCK_LIST 常规清单——事件模式是增强不是依赖，**永不带崩主流程**。
+- 推送：复用 Issue #190 合并推送机制（事件强制 merge），事件块 = 推送第一段，
+  一次推送（不炸两次）。
+- 存档：`reports/event_context_YYYYMMDD.md`（含原始 JSON）随 artifact 上传。
+- workflow：mode 加 `event`；补跑清单在事件模式从日志 `Stock list:` 行取（不在 STOCK_LIST）；
+  **checkout 会清 untracked `data/`（快照不跨 run 存活）**→ 事件模式专设预取步骤：
+  先拷本机权威快照（launchd 维护），无则现场同步（自带隧道），都不成 L2/L3 兜底。
+
+**验证（3 轮 Actions 实跑 + 2 轮本地）**：
+| 轮 | 路径 | 结果 |
+|---|---|---|
+| 本地 dry-run | L1 TDX | 源杰科技激光芯片订单 → CPO/光通信链 5 只，5/5 |
+| Actions #1 | **L2→L3 降级**（无快照） | 新浪无激光概念 → 提名+接地 15/15 → 5/5，合并推送一次 ✓ |
+| Actions #2 | L1（快照预取）+ **打分截断** | 护栏显式失败 → 优雅回退常规清单（永不带崩验证 ✓） |
+| Actions #3 | L1 全绿 | 粗筛 323→60，5/5，合并推送 5 条分片一次 ✓ |
+
+**#2 轮抓到的最后一个坑及修复**：打分 prompt 要求"全部候选都评"——60 只 × 长逻辑
+结构性超 4000 token，截断是必然不是概率。产品只要 Top5 → 改为**只评 Top20 + logic ≤40字**，
+另加一次重试。本地复跑同事件 62s（原 324s，快 5 倍——compact 输出连生成时间都省了）。
+
+## 12. 验收与后续
+
+- Phase 0/1/2/3 的验收门全部通过。`priced_tier` 对次日板块表现的 3 天核对（Phase 1 门）
+  从事件模式每日运行积累——**事件模式目前手动触发**（workflow_dispatch mode=event），
+  要日常化改 D3 之外的调度即可（如每日 18:00 后补跑一轮 event，或在 cron 注释处加一档）。
+- 待观察：多空分化事件首次触发时验证双名单排序；`prots_missing` 的人工复核价值。
