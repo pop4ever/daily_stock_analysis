@@ -2,6 +2,15 @@
 """src/event 的单元测试（无网络：LLM/akshare/隧道全部注入或隔离）。"""
 from __future__ import annotations
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolate_telemetry(monkeypatch, tmp_path):
+    """单元测试一律不许往仓库 data/event_picks.jsonl 写——那是真实证据台账，
+    混进假样本后验校准就会被污染。"""
+    monkeypatch.setenv("EVENT_TELEMETRY_PATH", str(tmp_path / "telemetry.jsonl"))
+
 from src.event.discovery import merge_news_items, norm_title, parse_ts
 from src.event.llm import extract_json
 from src.event.mapping import (
@@ -553,6 +562,10 @@ def test_markdown_renders_deepdive_sections():
 
 
 # ---------- 估值/市值双源（valuation） ----------
+import json  # noqa: E402
+import os  # noqa: E402
+import pathlib  # noqa: E402
+import sys  # noqa: E402
 from src.event import valuation as V  # noqa: E402
 
 
@@ -694,3 +707,93 @@ def test_valuation_line_labels_loss_and_no_dividend():
     md = event_context_markdown(ctx)
     assert "PE不适用(亏损)" in md and "-7.6" not in md      # 负 PE 不是「便宜」，要说明
     assert "无分红" in md and "0%股息" not in md
+
+
+# ---------- 事件台账 + PE 门槛后验校准 ----------
+def test_telemetry_records_picks_and_dropped(tmp_path, monkeypatch):
+    """被门槛剔掉的也要记——否则攒出来的只有幸存者，校准结论必错。"""
+    from src.event.telemetry import record, telemetry_path, build_records
+    monkeypatch.setenv("EVENT_TELEMETRY_PATH", str(tmp_path / "picks.jsonl"))
+    assert telemetry_path() == str(tmp_path / "picks.jsonl")
+    screen = {"picks": [{"code": "600938", "name": "中国海油",
+                         "comp": {"total": 72.5, "parts": {"证据": 20}, "unstable": False},
+                         "benefit_median": 95.0, "benefit_spread": 0,
+                         "n_samples": 3, "n_runs": 3,
+                         "val": {"pe_ttm": 10.13, "pe_dyn": 9.03, "pb": 1.69,
+                                 "dy_ratio": 4.35, "mcap_yi": 14344.54,
+                                 "src": "TQ Local+腾讯", "asof": "20261222"}}],
+              "deep_dive": {"tags": {"600938": {"chain": "上游材料设备",
+                                                "stage_role": "吃矿"}}},
+              "dropped_valuation": [{"code": "832566", "name": "梓橦宫",
+                                     "dropped_reason": "总市值 25.27 亿 < 门槛 30 亿"}]}
+    record({"event_summary": "油价上行", "category": "宏观"}, screen, warn=lambda m: None)
+    import json as _json
+    rows = [_json.loads(l) for l in
+            open(str(tmp_path / "picks.jsonl"), encoding="utf-8").read().splitlines()]
+    assert len(rows) == 2
+    keep, drop = rows[0], rows[1]
+    assert keep["dropped"] is False and drop["dropped"] is True
+    assert drop["drop_reason"].startswith("总市值 25.27")
+    assert keep["pe_ttm"] == 10.13 and keep["chain"] == "上游材料设备"
+    assert keep["stage_role"] == "吃矿" and keep["comp_total"] == 72.5
+    assert keep["event_summary"] == "油价上行" and keep["run_date"]
+
+    # 再跑一轮要追加而不是覆盖（台账的价值就在跨轮累积）
+    record({"event_summary": "另一事件"}, screen, warn=lambda m: None)
+    assert len(open(str(tmp_path / "picks.jsonl"), encoding="utf-8").readlines()) == 4
+
+
+def test_telemetry_failure_does_not_break_run(tmp_path, monkeypatch):
+    from src.event.telemetry import record
+    monkeypatch.setenv("EVENT_TELEMETRY_PATH", str(tmp_path / "no" / "such" / "dir" / "x.jsonl"))
+    (tmp_path / "no").mkdir()
+    os.chmod(str(tmp_path / "no"), 0o500)          # 只读目录 → 写入必失败
+    try:
+        warns = []
+        assert record({"event_summary": "e"}, {"picks": [{"code": "1"}]},
+                      warn=warns.append) == ""
+        assert any("失败" in w for w in warns)
+    finally:
+        os.chmod(str(tmp_path / "no"), 0o700)
+
+
+def test_pe_bucket_edges_and_fwd_window_guard(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "epc", str(pathlib.Path(__file__).resolve().parents[1] / "scripts" / "event_pe_calibration.py"))
+    epc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(epc)
+    assert epc.pe_bucket(-7.6) == "PE≤0(亏损)"
+    assert epc.pe_bucket(0.0) == "PE≤0(亏损)"      # PE=0 同样是「PE 不适用」
+    assert epc.pe_bucket(20.0) == "PE 0-20" and epc.pe_bucket(20.1) == "PE 20-40"
+    assert epc.pe_bucket(200.0) == "PE 80+" and epc.pe_bucket(None) == "PE缺失"
+    bars = [("2026-12-01", 10.0), ("2026-12-02", 11.0), ("2026-12-03", 12.0)]
+    assert epc.fwd_ret(bars, "2026-12-01", 1) == pytest.approx(10.0)   # +1 日 +10%
+    assert epc.fwd_ret(bars, "2026-12-02", 1) == pytest.approx(100.0 / 11.0)
+    assert epc.fwd_ret(bars, "2026-12-01", 5) is None        # 窗口不足 → None（不是 0）
+    assert epc.fwd_ret([], "2026-12-01", 1) is None
+
+
+def test_calibration_refuses_conclusion_on_small_sample(tmp_path, capsys):
+    """样本不足时必须输出「保持关闭」而不是给候选阈值——这是脚本存在的理由。"""
+    import subprocess
+    import sqlite3
+    root = pathlib.Path(__file__).resolve().parents[1]
+    jl = tmp_path / "picks.jsonl"
+    rows = [{"run_date": "2026-12-01", "code": f"60000{i}", "name": f"股{i}", "dropped": False,
+             "pe_ttm": 90.0 + i, "chain": "中游制造"} for i in range(4)]   # 只有 4 条
+    jl.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+    db = tmp_path / "db.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("create table stock_daily (code text, date text, close real)")
+    for i in range(4):
+        for d in range(1, 12):
+            con.execute("insert into stock_daily values (?,?,?)",
+                        (f"60000{i}", f"2026-12-{d:02d}", 10.0 + d))
+    con.commit(); con.close()
+    out = subprocess.run([sys.executable, str(root / "scripts" / "event_pe_calibration.py"),
+                          "--jsonl", str(jl), "--db", str(db), "--horizon", "5"],
+                         capture_output=True, text=True, cwd=str(root))
+    assert out.returncode == 0, out.stderr[-600:]
+    assert "样本不足" in out.stdout and "PE 阈值保持关闭" in out.stdout
+    assert "候选" not in out.stdout.split("## 结论")[1].split("样本不足")[0]

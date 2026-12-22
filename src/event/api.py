@@ -40,6 +40,8 @@ def run_event_screen(hours: int = 6, top: int = 5, rank: int = 1,
     if not res.get("picks"):
         warn("事件选股结果为空，放弃事件模式")
         return None
+    from .telemetry import record as _record_picks
+    _record_picks(event, res, warn=warn)
     return {"event": event, "screen": res}
 
 
@@ -82,6 +84,8 @@ def run_event_probe(hours: int = 6, top: int = 5, max_ranks: int = 3,
         if not res.get("picks"):
             warn("事件选股结果为空，放弃事件模式")
             return None
+        from .telemetry import record as _record_picks
+        _record_picks(event, res, warn=warn)
         return {"event": event, "screen": res}
     warn(f"候选事件（前 {max_ranks} 个）均已推送过，无新事件")
     return None

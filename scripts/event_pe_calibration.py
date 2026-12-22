@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""PE / 市值门槛的后验校准：拿事件台账对后验收益，看「高 PE 的那批后来怎么走」。
+
+台账由 `src/event/telemetry.py` 逐笔追加（含被门槛剔掉的，否则只有幸存者偏差）。
+后验收盘价默认读本地 `DATABASE_PATH` 的 `stock_daily`（`--fetch` 才走网络补，
+CI/离线不要加）。
+
+🔴 判据纪律（这份脚本存在的意义就是别让它自己编结论）：
+  1. 每格样本 < `--min-n`（默认 10）只出数字，**不参与定线**，并明写「样本不足」。
+  2. 总样本 < `--min-total`（默认 30）直接输出「PE 阈值保持关闭」，不给候选值。
+  3. 后验窗口不全的样本按缺失剔除并计数——**不把「没测到」写成「没出问题」**。
+
+用法：
+    ~/dsa-venv/bin/python scripts/event_pe_calibration.py                 # 离线
+    ~/dsa-venv/bin/python scripts/event_pe_calibration.py --horizon 10    # 看 10 日
+    EVENT_TELEMETRY_PATH=~/dsa-data/event_picks.jsonl DATABASE_PATH=~/dsa-data/stock_analysis.db \\
+        ~/dsa-venv/bin/python scripts/event_pe_calibration.py
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import statistics
+import sys
+from collections import defaultdict
+from typing import Dict, List, Optional
+
+PE_BUCKETS = [(None, 0.0, "PE≤0(亏损)"), (0.0, 20.0, "PE 0-20"), (20.0, 40.0, "PE 20-40"),
+              (40.0, 80.0, "PE 40-80"), (80.0, None, "PE 80+")]
+
+
+def pe_bucket(pe: Optional[float]) -> str:
+    if pe is None:
+        return "PE缺失"
+    for lo, hi, label in PE_BUCKETS:
+        if (lo is None or pe > lo) and (hi is None or pe <= hi):
+            return label
+    return "PE缺失"
+
+
+def load_rows(path: str) -> List[dict]:
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue      # 半行（写入被中断）跳过，但会在末尾计数
+    return rows
+
+
+def load_bars(db: str, codes: List[str]) -> Dict[str, List[tuple]]:
+    """{code: [(date, close), ...]} 升序。库不存在返回空。"""
+    if not os.path.exists(db):
+        return {}
+    out: Dict[str, List[tuple]] = defaultdict(list)
+    con = sqlite3.connect(db)
+    try:
+        for code in codes:
+            cur = con.execute(
+                "select date, close from stock_daily where code = ? and close is not null "
+                "order by date", (code,))
+            out[code] = [(str(d)[:10], float(c)) for d, c in cur.fetchall()]
+    finally:
+        con.close()
+    return dict(out)
+
+
+def fwd_ret(bars: List[tuple], run_date: str, horizon: int) -> Optional[float]:
+    """run_date 当日或之后第一根为基准，往后数 horizon 根；窗口不足返回 None。"""
+    if not bars:
+        return None
+    base = next((i for i, (d, _) in enumerate(bars) if d >= run_date), None)
+    if base is None or base + horizon >= len(bars):
+        return None
+    p0 = bars[base][1]
+    p1 = bars[base + horizon][1]
+    return (p1 / p0 - 1.0) * 100.0 if p0 else None
+
+
+def summarize(rows: List[dict], bars: Dict[str, List[tuple]], horizon: int,
+              key: str, min_n: int, min_total: int, title: str) -> bool:
+    """按 key 分桶出后验收益表；返回「是否够定线」。"""
+    cells: Dict[str, List[float]] = defaultdict(list)
+    lack = 0
+    for r in rows:
+        k = str(r.get(key) or "（无）")
+        v = fwd_ret(bars.get(str(r.get("code", ""))) or [], str(r.get("run_date", "")), horizon)
+        if v is None:
+            lack += 1
+        else:
+            cells[k].append(v)
+    total = sum(len(v) for v in cells.values())
+    print(f"\n## {title}｜{horizon} 交易日后验收益")
+    print(f"\n| {key} | n | 中位% | 均值% | 胜率% |")
+    print("|---|---|---|---|---|")
+    enough = total >= min_total
+    for k in sorted(cells, key=lambda x: -len(cells[x])):
+        vs = cells[k]
+        win = 100.0 * len([x for x in vs if x > 0]) / len(vs)
+        flag = "" if len(vs) >= min_n else f" ⚠️样本不足(<{min_n})"
+        print(f"| {k} | {len(vs)}{flag} | {statistics.median(vs):+.2f} "
+              f"| {statistics.mean(vs):+.2f} | {win:.0f} |")
+    if not cells:
+        print(f"| （无可判定样本） | 0 | - | - | - |")
+    print(f"\n可判定 {total} 条；后验窗口不足/无行情 {lack} 条（已剔除，不计入任何一桶）。")
+    return enough
+
+
+def main() -> int:
+    try:
+        from src.event.telemetry import telemetry_path
+    except ImportError:          # 从 scripts/ 直接跑时仓库根不在 sys.path
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from src.event.telemetry import telemetry_path
+
+    ap = argparse.ArgumentParser(description="事件选股 PE/市值门槛后验校准")
+    ap.add_argument("--jsonl", default="", help="台账路径（默认取 EVENT_TELEMETRY_PATH/库同目录）")
+    ap.add_argument("--db", default="", help="SQLite 路径（默认取 DATABASE_PATH）")
+    ap.add_argument("--horizon", type=int, default=5, help="后验交易日数（默认 5）")
+    ap.add_argument("--min-n", type=int, default=10, help="每格最小样本，不足不参与定线")
+    ap.add_argument("--min-total", type=int, default=30, help="总样本门槛，不足不给候选阈值")
+    a = ap.parse_args()
+
+    jl = os.path.expanduser(a.jsonl or telemetry_path())
+    db = os.path.expanduser(a.db or os.environ.get("DATABASE_PATH", "./data/stock_analysis.db"))
+    if not os.path.exists(jl):
+        print(f"❌ 没有台账文件：{jl}\n   （事件模式跑过之后才会生成；"
+              f"Actions 上要确认 DATABASE_PATH 指向工作区外，否则每轮被清）")
+        return 1
+    rows = load_rows(jl)
+    picked = [r for r in rows if not r.get("dropped")]
+    dropped = [r for r in rows if r.get("dropped")]
+    print(f"台账 {jl}\n共 {len(rows)} 条：入选 {len(picked)}、门槛剔除 {len(dropped)}")
+    for r in picked:
+        r["pe_bucket"] = pe_bucket(r.get("pe_ttm"))
+
+    bars = load_bars(db, sorted({str(r.get("code", "")) for r in rows}))
+    if not bars:
+        print(f"⚠️ {db} 里读不到行情（stock_daily 为空或库不存在）——"
+              f"后验收益无法计算；等库攒出历史再跑，或先手动补数据")
+        return 1
+
+    ok1 = summarize(picked, bars, a.horizon, "pe_bucket", a.min_n, a.min_total, "按 PE 分桶（入选股）")
+    summarize(picked, bars, a.horizon, "chain", a.min_n, a.min_total, "按产业链环节（入选股）")
+    summarize(picked, bars, a.horizon, "stage_role", a.min_n, a.min_total, "按矿/铲子定位（入选股）")
+    if dropped:
+        summarize(dropped, bars, a.horizon, "name", a.min_n, a.min_total, "被市值门槛剔掉的（验证门槛本身）")
+
+    print("\n## 结论")
+    if not ok1:
+        print(f"样本不足（可判定 < {a.min_total}）→ **PE 阈值保持关闭**（`EVENT_PE_MAX` 不设值）。"
+              f"\n继续攒：每次事件模式跑完自动追加台账，攒够再看这张表。")
+        return 0
+    print("样本量已达门槛，可以讨论分环节的 PE 线——但**先人工核这三件事再改代码**：\n"
+          "  1. 每格 n 是否都 ≥ min-n（表里带 ⚠️ 的格不算数）；\n"
+          "  2. 后验窗口是否覆盖不同市场环境（只在一段单边行情里攒的样本会骗人）；\n"
+          "  3. 「高 PE 后来差」是否在同环节内部成立（环节间的差异不能当 PE 结论用）。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

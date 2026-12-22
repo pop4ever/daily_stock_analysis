@@ -42,6 +42,11 @@ jobs:
     # 兼容误将 STOCK_LIST 配到同名 Environment variables 的场景；
     # 推荐位置仍是 Settings -> Secrets and variables -> Actions -> Repository variables。
     environment: STOCK_LIST
+    # 数据库与事件台账必须落在工作区外：actions/checkout 每轮清 untracked 文件
+    # （实测 logs/ 只剩当天、stock_daily 只有单轮 K 线 → 断点续传等于没有、
+    #  台账永远攒不起来）。库落 ~/.dsa-data/，事件台账默认同目录 event_picks.jsonl。
+    env:
+      DATABASE_PATH: ${{ runner.user_home }}/dsa-data/stock_analysis.db
     # 添加超时限制，防止任务卡死
     timeout-minutes: ${{ fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '30') }}
     

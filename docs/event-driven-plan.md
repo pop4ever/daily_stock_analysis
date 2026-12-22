@@ -512,3 +512,53 @@ PB 1.69 vs 1.69、688498 是 24.76 vs 24.68（净资产报告期不同）。
 （估值闸误插进 `score()`，那里 `top` 是 int）因此查了十几分钟——现已附
 `traceback.format_exc()[-1500:]`。**降级路径本身是对的**：事件模式失败 → 回退常规清单，
 没带崩整轮。45 单测（含 6 条估值新测试）全过。
+
+## 18. 「先攒样本再定 PE 线」的配套设施（2026-12-22 深夜）
+
+决定：`EVENT_PE_MAX` **保持关闭**。事件语境下设备/材料/模块的合理倍数差数倍，
+拍一个统一阈值就是编数。改成先把证据攒起来，再回头看「高 PE 的那批后来怎么走」。
+
+### 实测发现的挡路问题：工作区每轮被清
+
+`actions/checkout` 清 untracked，实测 `logs/` 只剩当天、`stock_daily` 只有 **215 行 /
+60 天 = 单轮 K 线**、`analysis_history` 只有当天 5 条。也就是说：
+
+- **断点续传在 Actions 上等于没有**（每轮重拉全部 K 线，5 只 327 s 里有相当一部分是白拉）；
+- 任何落在 `data/` 的东西（台账、历史报告）永远攒不起来。
+
+workflow 早就为板块快照绕过一次这个坑（从 `~/projects/dsa-fork/data/concept_map.json` 拷），
+但库本身没人管。现在 job 级加：
+
+```yaml
+    env:
+      DATABASE_PATH: ${{ runner.user_home }}/dsa-data/stock_analysis.db
+```
+
+库和台账一起搬到工作区外（`~/.dsa-data/`），顺带让断点续传真正开始积累。
+
+### 三件新东西
+
+| 东西 | 作用 |
+|---|---|
+| `src/event/telemetry.py` | 每次事件模式**逐笔追加**台账（默认 `DATABASE_PATH` 同目录 `event_picks.jsonl`）：日期、代码、模型自评的 `chain`/`stage_role`、合成分与各分项、受益分采样与极差、当日 PE/PB/股息/市值、来源与数据日期 |
+| 被门槛剔掉的**也记**（`dropped=True` + 原因） | 否则攒出来的全是幸存者，后验结论必错；顺带能验证 30 亿门槛本身有没有用 |
+| `scripts/event_pe_calibration.py` | 台账 × `stock_daily` 后验收益，按 **PE 桶 / 产业链环节 / 矿铲定位** 分桶出中位、均值、胜率；写台账是旁路，失败只 warn，绝不带崩分析 |
+
+### 校准脚本的三道闸门（它必须会拒绝下结论）
+
+1. 每格样本 < `--min-n`（默认 10）→ 数字照出但标 `⚠️样本不足`，**不参与定线**；
+2. 可判定总数 < `--min-total`（默认 30）→ 直接输出「**PE 阈值保持关闭**」，不给候选值；
+3. 后验窗口不足/无行情 → 计入「不足」并从所有桶剔除，**不把「没测到」写成「没出问题」**。
+
+样本够了它也不改代码，只列三条人工核对项（每格够不够、是否覆盖不同市场环境、
+高 PE 的差是否在**同环节内部**成立）。用法：
+
+```bash
+DATABASE_PATH=~/dsa-data/stock_analysis.db ~/dsa-venv/bin/python scripts/event_pe_calibration.py --horizon 5
+```
+
+### 测试的一处自我污染
+
+加遥测时，已有的一条 API 测试把假样本写进了真实台账路径（`data/event_picks.jsonl`，
+幸而 `/data/` 在 gitignore 里）。已加 autouse fixture 把 `EVENT_TELEMETRY_PATH` 指到 tmp——
+**测试污染真实证据台账比测试失败更糟**：假样本混进后验表，结论会静默错掉。49 单测全过。
