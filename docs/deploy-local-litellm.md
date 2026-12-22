@@ -124,3 +124,42 @@ cd ~/actions-runner && ./svc.sh stop && ./svc.sh uninstall
   别让陌生 PR 直接在这台 mini 上跑代码。
 - 行情源默认走 AkShare/Baostock/YFinance 免费接口，无限流保证；
   需要稳定行情再配 `TUSHARE_TOKEN`。
+
+## 失败补跑（工作流内置）
+
+症状：一次跑完报告只覆盖 3~4 只股票，日志里是
+`[NVDA] Analysis unsuccessful: LLM response is not valid JSON` 或 `Stock analysis cancelled`。
+模型在 JSON 外面加了说明文字或多段代码块时，`src/analyzer.py:6244` 直接判 `ambiguous_json` 丢股，
+重试次数不可配。
+
+工作流因此在「执行股票分析」末尾加了一段补跑：**只补本轮失败的股票**，
+`--no-market-review --no-notify` 再跑一轮，两份报告都留在 artifact。
+补跑结果不改变 job 颜色（失败细节看日志与 `reports_retry/`）。
+
+### 定下这段实现的三条实测约束（别再改回去）
+
+1. **第二次成功运行会整份覆盖 `reports/report_YYYYMMDD.md`**（实测：先跑 600519 出报告，
+   再单跑 TSLA 成功后报告只剩 TSLA）→ 首轮报告先 `cp` 到 `reports_retry/round1_*`，
+   补跑结果存 `round2_*`，然后把 `reports/` 恢复成首轮（覆盖面最大那份）。
+2. **断点续传只复用行情数据，不复用 LLM 分析**（日志 `data already exists, skipping fetch (resume)`，
+   但每只仍打 `[LLM Call]`）→ 重跑全表等于再花一遍全量调用，所以只补失败清单。
+3. **补跑必须 `--no-notify`**，否则一份仪表盘被推两次。
+
+另外：同一天的 `logs/stock_analysis_*.log` 是**追加**写的（workspace 不整份清），
+所以补跑用「步骤开始前的字节偏移」切出本轮日志再 grep，不能整份文件当本轮证据——
+否则会把上一轮失败的股票又抱出来重跑。这段逻辑在 bash 3.2（macOS 自带）下测过三种场景：
+有失败、零失败、失败代码不在 STOCK_LIST、以及失败行属于同一天更早的一轮。
+
+## 丢股实测记录（2026-12-22）
+
+| 配置 | 成功/总数 | 5 股耗时 |
+|---|---|---|
+| 聚合别名（4 次） | 3/5、4/5、3/5、3/5 → 13/20 | ~1042 s |
+| 聚合 + `LLM_TEMPERATURE=0.2` | 3/5（无效，已回滚） | 1042 s |
+| 钉 `strata-qwen3.8-flash-next`（现用） | 4/5 | **658 s** |
+
+- 聚合组的 halogen 腿在 LiteLLM 配置里钉着 `max_tokens: 3072`，曾怀疑是它截断报告；
+  但钉到无上限的 Strata 后**仍会失败**（换标的也失败）→ **不是截断**，是输出形态不合
+  DSA 的解析规则。halogen 独立别名另有服务端 8192 token 上限（实测 `finish_reason=length`）。
+- 各后端「4/4 合规」的微测**无效**：探针输出太短，既没触到 token 上限，也没复现长报告才会
+  出现的「多段代码块」。结论：这类合规率必须用真实量级的输出测。

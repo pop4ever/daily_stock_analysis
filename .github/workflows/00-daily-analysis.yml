@@ -608,6 +608,14 @@ jobs:
           echo "=========================================="
           echo ""
           
+          # 记录日志起点：同一天的日志文件是追加写的（workspace 不整份清），
+          # 不能把整份日志当本轮证据，否则会把上一轮失败的股票又抱出来重跑。
+          LOG_MARK="${RUNNER_TEMP:-.}/dsa-log-mark.txt"
+          : > "$LOG_MARK"
+          for f in logs/stock_analysis_*.log; do
+            [ -f "$f" ] && printf '%s\t%s\n' "$f" "$(wc -c < "$f" | tr -d ' ')" >> "$LOG_MARK"
+          done
+
           # 构建命令行参数
           FORCE_RUN_ARG=""
           if [ "${{ github.event.inputs.force_run }}" = "true" ]; then
@@ -623,6 +631,64 @@ jobs:
           else
             python main.py $FORCE_RUN_ARG
           fi
+
+          # ==========================================================
+          # 失败补跑：LLM 输出不合规定（ambiguous_json）或单股超时的股票，补跑一轮
+          # 实测定下的三条约束（见 docs/deploy-local-litellm.md）：
+          #   1) 第二次成功运行会整份覆盖 reports/report_YYYYMMDD.md → 首轮报告先另存
+          #   2) 断点续传只复用行情数据，LLM 分析不复用 → 只补失败股票，不重跑全表
+          #   3) 补跑用 --no-notify，否则一份仪表盘被推两次
+          # ==========================================================
+          mkdir -p reports_retry
+          for f in reports/report_*.md; do
+            [ -f "$f" ] && cp "$f" "reports_retry/round1_$(basename "$f")"
+          done
+
+          THIS_RUN_LOG="${RUNNER_TEMP:-.}/dsa-this-run.log"
+          : > "$THIS_RUN_LOG"
+          for f in logs/stock_analysis_*.log; do
+            [ -f "$f" ] || continue
+            OFF=$(awk -v f="$f" -F'\t' '$1==f {print $2}' "$LOG_MARK" 2>/dev/null)
+            if [ -n "${OFF:-}" ]; then tail -c +"$((OFF+1))" "$f"; else cat "$f"; fi
+          done >> "$THIS_RUN_LOG"
+
+          FAILED_CODES=$(sed -n 's/.*\[\([A-Za-z0-9._]*\)\] Analysis unsuccessful:.*/\1/p' "$THIS_RUN_LOG" \
+            | tr '[:lower:]' '[:upper:]' | sort -u)
+
+          # 只重跑本次 STOCK_LIST 里的代码，并把日志里归一化成大写的代码换回原写法
+          RETRY=""
+          OLD_IFS="$IFS"; IFS=','
+          for want in $STOCK_LIST; do
+            want_upper=$(printf '%s' "$want" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]')
+            if printf '%s\n' "$FAILED_CODES" | grep -qx "$want_upper"; then
+              RETRY="${RETRY:+$RETRY,}$want"
+            fi
+          done
+          IFS="$OLD_IFS"
+
+          if [ "$MODE" != "market-only" ] && [ -n "$RETRY" ]; then
+            echo ""
+            echo "🔁 首轮失败股票: $RETRY —— 补跑一轮"
+            python main.py --stocks "$RETRY" --no-market-review $FORCE_RUN_ARG --no-notify \
+              || echo "⚠️ 补跑仍有失败（不标红整个 job，看下面两份报告）"
+            for f in reports/report_*.md; do
+              [ -f "$f" ] && cp "$f" "reports_retry/round2_$(basename "$f")"
+            done
+            # 主报告恢复成首轮（覆盖面最大），补跑结果留在 reports_retry/round2_*
+            for f in reports_retry/round1_report_*.md; do
+              [ -f "$f" ] && cp "$f" "reports/$(basename "${f#reports_retry/round1_}")"
+            done
+            echo "📄 主报告 reports/ = 首轮；补跑结果 = reports_retry/round2_*（都在 artifact 里）"
+          else
+            echo "✅ 本轮无失败股票，跳过补跑"
+          fi
+
+          {
+            echo "### 失败补跑"
+            echo ""
+            echo "- 首轮失败待补：\`${RETRY:-无}\`"
+            echo "- 主报告=首轮备份：\`reports/\`；补跑结果：\`reports_retry/round2_*\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       
       - name: 上传分析报告
         uses: actions/upload-artifact@v6
@@ -631,6 +697,7 @@ jobs:
           name: analysis-reports-${{ github.run_number }}
           path: |
             reports/
+            reports_retry/
             logs/
           retention-days: 30
       
