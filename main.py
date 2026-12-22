@@ -445,6 +445,11 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help='事件模式：取关联度前 N 只股票（默认 5）'
     )
     parser.add_argument(
+        '--event-probe',
+        action='store_true',
+        help='事件模式（自动探测用）：无事件或事件已推送过时静默退出，不跑常规回退清单'
+    )
+    parser.add_argument(
         '--portfolio',
         type=str.lower,
         choices=('futu', 'ibkr'),
@@ -1175,14 +1180,29 @@ def run_full_analysis(
     # 结果覆盖 --stocks/STOCK_LIST，走同一条管线（继承补跑/推送/artifact）。
     # 失败或无事件时 warn 并回退常规清单——事件模式是增强不是依赖。
     event_ctx = None
+    event_fp = None
+    _event_fp_marked = [False]
     if getattr(args, 'event_screen', False):
         from src.event.api import run_event_screen, save_event_context
+        from src.event.state import event_fingerprint, is_pushed
         event_ctx = run_event_screen(
             hours=getattr(args, 'event_hours', 6),
             top=getattr(args, 'event_top', 5),
             warn=lambda m: logger.info("[event] %s", m),
         )
+        if getattr(args, 'event_probe', False):
+            # 自动探测（盘中定时）：无事件 / 事件已推送过 → 静默退出。
+            # 手动 event 模式无事件要回退常规清单，probe 模式不推（否则每小时灌一份 watchlist）。
+            if not event_ctx:
+                logger.info("[event] probe: 无可交易事件，静默退出")
+                return True
+            event_fp = event_fingerprint(event_ctx['event'])
+            if is_pushed(event_fp):
+                logger.info("[event] probe: 事件已推送过 (%s)，静默退出", event_fp)
+                return True
+            logger.info("[event] probe: 新事件 (%s)，进入分析", event_fp)
         if event_ctx:
+            event_fp = event_fp or event_fingerprint(event_ctx['event'])
             stock_codes = [p['code'] for p in event_ctx['screen']['picks']]
             analysis_targets = None
             try:
@@ -1639,8 +1659,23 @@ def run_full_analysis(
                             merged_send_kwargs["viewmodel"] = market_review_vm
                     if pipeline.notifier.send(combined_content, **merged_send_kwargs):
                         logger.info("Sent merged notification (stocks + market review)")
+                        if event_fp:
+                            from src.event.state import mark_pushed
+                            mark_pushed(event_fp)
+                            logger.info("[event] 已记录推送指纹: %s", event_fp)
+                            _event_fp_marked[0] = True
                     else:
                         logger.warning("Failed to send merged notification")
+
+        # 事件指纹兜底：非合并推送路径（single-notify / 单股推送）也要记，
+        # 否则盘中探测每小时会把同一事件重复推一遍。
+        if (event_fp and not _event_fp_marked[0]
+                and not getattr(args, 'no_notify', False)
+                and not getattr(args, 'dry_run', False)
+                and (results or market_report)):
+            from src.event.state import mark_pushed
+            mark_pushed(event_fp)
+            logger.info("[event] 已记录推送指纹（兜底路径）: %s", event_fp)
 
         # 输出摘要
         if results:

@@ -222,3 +222,36 @@ def test_save_event_context(tmp_path):
     d = json.loads(j)
     assert d["event"]["event_summary"] == "揖斐电产能售罄"
     assert d["picks"][0]["code"] == "002938"
+
+
+# ---------- state（盘中自动探测去重） ----------
+from src.event.state import (  # noqa: E402
+    TTL_SECONDS, event_fingerprint, is_pushed, mark_pushed,
+)
+
+
+def test_event_fingerprint_normalization():
+    a = event_fingerprint({"event_summary": "源杰科技：收到约24.6亿元大功率激光器芯片订单"})
+    b = event_fingerprint({"event_summary": "源杰科技 收到约24.6亿元 大功率激光器芯片订单！"})
+    c = event_fingerprint({"event_summary": "完全不同的事件"})
+    assert a == b, "标点/空白不同应同指纹"
+    assert a != c
+    assert len(a) == 12
+
+
+def test_state_mark_and_ttl(tmp_path, monkeypatch):
+    p = tmp_path / "state.json"
+    fp = "abc123def456"
+    assert is_pushed(fp, str(p)) is False
+    mark_pushed(fp, str(p), now=1000.0)
+    assert is_pushed(fp, str(p), now=1001.0) is True
+    assert is_pushed(fp, str(p), now=1000.0 + TTL_SECONDS + 1) is False
+    # mark 时顺手清理过期
+    mark_pushed("zzz", str(p), now=1000.0 + TTL_SECONDS + 2)
+    import json
+    d = json.loads(p.read_text())
+    assert fp not in d and "zzz" in d
+
+
+def test_state_missing_file_is_empty(tmp_path):
+    assert is_pushed("nope", str(tmp_path / "missing.json")) is False

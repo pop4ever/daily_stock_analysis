@@ -3,6 +3,10 @@ name: 每日股票分析
 on:
   # 定时触发 - 每天北京时间 18:00 (UTC 10:00)
   schedule:
+    # 盘中事件探测：北京 10:00-15:00 每小时一轮（UTC 2:00-7:00）。
+    # 只跑事件模式 + --event-probe：无新事件/已推送过则静默退出（不推 watchlist）。
+    # 去重状态在 runner 的 ~/.dsa-event-state.json（checkout 不碰 $HOME），TTL 7 天。
+    - cron: '0 2-7 * * 1-5'
     - cron: '0 10 * * 1-5'     # 周一到周五，UTC 10:00 = 北京时间 18:00
   
   # 手动触发
@@ -80,7 +84,9 @@ jobs:
       # com.homelab.tdx-concept-sync 每日 17:00 维护），没有/失败再现场同步
       # （自带 ssh 隧道）；都不成则事件模块自动走 L2 新浪 / L3 提名兜底，不阻塞。
       - name: 事件模式预取 TDX 板块快照
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'event'
+        if: >-
+          (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'event')
+          || (github.event_name == 'schedule' && github.event.schedule == '0 2-7 * * 1-5')
         run: |
           SRC="$HOME/projects/dsa-fork/data/concept_map.json"
           mkdir -p data
@@ -549,6 +555,11 @@ jobs:
 
           # 判断运行模式
           MODE="${{ github.event.inputs.mode || 'full' }}"
+          EVENT_PROBE_ARG=""
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" = "0 2-7 * * 1-5" ]; then
+            MODE="event"
+            EVENT_PROBE_ARG="--event-probe"
+          fi
           
           echo "=========================================="
           echo "🚀 A股自选股智能分析系统"
@@ -654,7 +665,7 @@ jobs:
           elif [ "$MODE" = "stocks-only" ]; then
             python main.py --no-market-review $FORCE_RUN_ARG
           elif [ "$MODE" = "event" ]; then
-            python main.py --event-screen --no-market-review $FORCE_RUN_ARG
+            python main.py --event-screen $EVENT_PROBE_ARG --no-market-review $FORCE_RUN_ARG
           else
             python main.py $FORCE_RUN_ARG
           fi
