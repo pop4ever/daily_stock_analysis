@@ -148,7 +148,9 @@ ADJUDICATE_PROMPT = """以下是多源（财联社/东财/同花顺/富途）合
 排除：纯行情快讯、无信息量一句话、已充分兑现的旧闻。{excludes_block}
 只输出 JSON：
 {{"event_summary":"事件一句话摘要",
-"news_ids":[支撑该事件的新闻行号，1到3个],
+"news_ids":[支撑该事件的新闻行号，1到3个——必须是陈述事件事实本身的那几条
+（公告/政策/订单/业绩/原因），**不要选纯行情反应**（"XX盘前下跌5%"、"XX涨停"、
+"期权异动"、"主力资金净流出"这类），那些是结果不是事件],
 "category":"业绩|政策|订单|产品|资本运作|监管|其他",
 "direction":"利好|利空|中性|多空分化",
 "why_beneficiary":"受益方逻辑一句话（direction=利好或多空分化时必填，否则空串）",
@@ -162,6 +164,44 @@ ADJUDICATE_PROMPT = """以下是多源（财联社/东财/同花顺/富途）合
 priced_tier 锚点：未定价=刚发布、市场尚未发酵；初步定价=已发酵约半日到一日；
 充分定价=已发酵多日或利好已明确兑现（此时不得再用「刚出」理由加分）。
 direction=多空分化 用于「A类公司受益同时B类公司受损」的事件（如出口管制：海外链受损、国产替代受益），两个 why 都必须写。"""
+
+
+# 纯行情反应行（结果，不是事件）——2026-12-22 实测：裁决会把"盘前期权异动/XX跌超5%"
+# 当成事件原文回传，用户在推送里看到的是行情跳动而不是新闻本身。提示词管不住，代码兜。
+_REACTIVE_RE = re.compile(
+    r"期权异动|涨停|跌停|跌超|涨超|下跌|上涨|净流出|净流入|成交额|换手率|主力资金")
+
+
+def _is_reactive(text: str) -> bool:
+    return bool(_REACTIVE_RE.search(str(text or "")))
+
+
+def _pick_news_items(news: List[dict], ids: List[int], summary: str) -> List[dict]:
+    """挑事件原文：优先陈述事实的行；全是行情反应时用摘要关键词回捞一条。"""
+    # 只按**标题**判行情行：标题是给用户看的那一行，也是模型选错的那一层。
+    # 拿正文判会误杀"要闻一览"这类摘要新闻——它的正文里必然引用涨跌幅。
+    chosen = [news[i - 1] for i in ids if 1 <= i <= len(news)]
+    keep = [n for n in chosen if not _is_reactive(n.get("title", ""))]
+    if keep:
+        return keep[:3]
+    # 全是行情反应 → 按与摘要的 2-gram 重合度在整条流里找"陈述事实"的那条
+    s = re.sub(r"[^\w\u4e00-\u9fff]+", "", str(summary or ""))
+    sb = {s[i:i + 2] for i in range(len(s) - 1)}
+    best, best_score = None, 0.0
+    for n in news[:150]:
+        if _is_reactive(n.get("title", "")):
+            continue
+        text = f"{n.get('title','')} {n.get('content','')}"
+        h = re.sub(r"[^\w\u4e00-\u9fff]+", "", text)
+        hb = {h[i:i + 2] for i in range(len(h) - 1)}
+        if not hb:
+            continue
+        score = len(sb & hb) / len(sb | hb) if sb else 0.0
+        if score > best_score:
+            best, best_score = n, score
+    if best is not None and best_score >= 0.05:
+        return [best]
+    return chosen[:3]   # 兜底：宁可显示行情行，也不给空
 
 
 def adjudicate(news: List[dict], rank: int = 1,
@@ -185,8 +225,9 @@ def adjudicate(news: List[dict], rank: int = 1,
     # 回溯源新闻（截到 3 条，越界丢弃）：推送展示的"新闻原文+来源+时间"来自这里
     ids = [i for i in out.get("news_ids", [])
            if isinstance(i, int) and 1 <= i <= len(news)][:3]
+    picked = _pick_news_items(news, ids, str(out.get("event_summary", "")))
     out["news_items"] = [{k: n.get(k) for k in ("time", "sources", "title", "content")}
-                         for i in ids for n in [news[i - 1]]]
+                         for n in picked]
     return out
 
 

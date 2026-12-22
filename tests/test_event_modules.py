@@ -353,3 +353,52 @@ def test_feishu_card_drops_markdown_fallback_regression():
     cards = build_feishu_cards_v2(
         vm, web_url="https://open.feishu.cn/hook/x", keyword="股票", max_card_bytes=30000)
     assert cards and "SENTINEL_事件新闻" not in str(cards)
+
+
+def test_pick_news_items_prefers_fact_over_price_reaction():
+    """裁决回传的全是行情反应行 → 用摘要关键词回捞陈述事实的那条。
+
+    2026-12-22 实测：模型把"盘前期权异动：英伟达盘前下跌5.2%"当事件原文，
+    而真新闻（财联社"美出口管制新规拖累AI硬件股"）就在同一条流里。
+    """
+    from src.event.discovery import _pick_news_items
+
+    news = [
+        {"title": "盘前期权异动：英伟达盘前下跌5.2%", "content": "成交量159张",
+         "sources": ["富途"], "time": "t"},
+        {"title": "盘前期权异动：闪迪盘前下跌5.8%", "content": "x",
+         "sources": ["富途"], "time": "t"},
+        {"title": "美股盘前要闻一览：美出口管制新规拖累AI硬件股", "content": "出口管制",
+         "sources": ["财联社"], "time": "t"},
+    ]
+    got = _pick_news_items(news, [1, 2], "美国出口管制新规拖累AI硬件股盘前大跌")
+    assert len(got) == 1 and got[0]["sources"] == ["财联社"]
+
+
+def test_pick_news_items_keeps_non_reactive_choices():
+    from src.event.discovery import _pick_news_items
+    news = [
+        {"title": "源杰科技：收到约24.6亿元订单", "content": "公告", "sources": ["东财"], "time": "t"},
+        {"title": "某股涨停", "content": "y", "sources": ["富途"], "time": "t"},
+    ]
+    got = _pick_news_items(news, [1, 2], "源杰科技收到大额订单")
+    assert [n["sources"][0] for n in got] == ["东财"]   # 丢掉行情行，保留事实行
+
+
+def test_pick_news_items_falls_back_when_nothing_better():
+    from src.event.discovery import _pick_news_items
+    news = [{"title": "A股涨停", "content": "x", "sources": ["富途"], "time": "t"}]
+    got = _pick_news_items(news, [1], "毫不相关的摘要文字")
+    assert got and got[0]["title"] == "A股涨停"          # 宁可不完美也不给空
+
+
+def test_pick_news_items_digest_line_is_not_reactive():
+    """"要闻一览"标题是事实、正文必然引用涨跌幅 → 不能按正文误判成行情行。"""
+    from src.event.discovery import _pick_news_items
+    news = [
+        {"title": "美股盘前要闻一览：美出口管制新规拖累AI硬件股",
+         "content": "英伟达跌超5%，闪迪下跌5.8%，主力资金净流出", "sources": ["财联社"], "time": "t"},
+        {"title": "盘前期权异动：英伟达盘前下跌5.2%", "content": "x", "sources": ["富途"], "time": "t"},
+    ]
+    got = _pick_news_items(news, [1, 2], "美出口管制新规拖累AI硬件股")
+    assert [n["sources"][0] for n in got] == ["财联社"]
