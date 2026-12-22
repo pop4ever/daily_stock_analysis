@@ -188,8 +188,42 @@ cd ~/actions-runner && ./svc.sh stop && ./svc.sh uninstall
 | 聚合 + `LLM_TEMPERATURE=0.2` | 3/5（无效，已回滚） | 1042 s |
 | 钉 `strata-qwen3.8-flash-next`（现用） | 4/5 | **658 s** |
 
-- 聚合组的 halogen 腿在 LiteLLM 配置里钉着 `max_tokens: 3072`，曾怀疑是它截断报告；
-  但钉到无上限的 Strata 后**仍会失败**（换标的也失败）→ **不是截断**，是输出形态不合
-  DSA 的解析规则。halogen 独立别名另有服务端 8192 token 上限（实测 `finish_reason=length`）。
-- 各后端「4/4 合规」的微测**无效**：探针输出太短，既没触到 token 上限，也没复现长报告才会
-  出现的「多段代码块」。结论：这类合规率必须用真实量级的输出测。
+### 根因（2026-12-22 定案）：思考把输出预算吃光了，JSON 被截断
+
+先更正本文前面两条错的结论：
+- 「钉到无上限的 Strata 仍失败 → **不是截断**」——错。确实是截断，只是截在**思考预算**里，
+  不是 `max_tokens` 配小了。
+- 「输出形态不合解析规则 / 多段代码块」——错。实测 NVDA 的回复以 json 代码围栏开头、TSLA 的以裸
+  左花括号开头，**两者报的错完全一样**（ambiguous_json），围栏不是变量。
+
+取证（都是同一轮里的真实日志，非推测）：
+
+1. 失败响应长度挤在一起：`length 4836 / 4867 / 4898 chars`——撞天花板的形状，不是随机长文字。
+2. 紧接着一行 `[LLM Integrity] Missing required fields ['dashboard.core_conclusion.one_sentence',
+   'dashboard.intelligence.risk_alerts', …]`——JSON 不完整，不是“多写了废话”。
+3. 同一分钟 **NVDA 也报同一条 ambiguous_json**（它靠补跑才过）→ 不是「TSLA 特有」，
+   是**跟输出长度赛跑**的普遍故障：思考短的股票过，长的挂。
+
+直接量后端（同 alias、`max_tokens=8192`）：
+
+| 请求 | finish | completion_tokens | 正文字符 | reasoning 字符 |
+|---|---|---|---|---|
+| 基线（现状） | `length` | 8192 | 2,030 | **16,783** |
+| `reasoning_effort: none` | — | — | — | **400 Bad Request**（此后端不收） |
+| `chat_template_kwargs.enable_thinking=false` | 仍 `length`（探针要 6000 个数，本来写不完） | 8192 | **8,192** | **0** |
+
+即：8192 token 额度里几乎全给了 `reasoning_content`，留给 JSON 的只够写半份报告。
+DSA 侧的两个事实配合成了这个结果：
+
+- `src/analyzer.py:4318` — `max_tokens` 默认 **8192**，且 `max_output_tokens` 从未被任何 env 写入
+  `generation_config`（grep 无引用）→ 不可配。
+- `src/agent/llm_adapter.py:356 get_thinking_extra_body()` — 思考开关是**按模型名硬编码的白名单**
+  （deepseek-reasoner / deepseek-chat / MiniMax-M3.1-Flash），`strata-qwen3.8-flash-next` 不在表里
+  → 不发任何思考控制参数。上游注释自己就写了这个坑：“hidden reasoning cannot consume the
+  whole completion budget and leave an empty answer”。
+
+可用药方：`chat_template_kwargs.enable_thinking=false`（实测 reasoning 直接归 0，还快 ~20%）。
+`reasoning_effort` 这条走不通（400）。
+
+另外保留那条取证教训：各后端「4/4 合规」的微测**无效**，探针输出太短既没触到 token 上限、
+也没进入长报告才会出现的截断区间。这类合规率必须用真实量级的输出测。
