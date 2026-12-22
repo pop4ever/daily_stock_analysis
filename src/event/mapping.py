@@ -617,13 +617,7 @@ def score(event: dict, cands: List[dict], top: int = 5,
                               p["comp"]["total"],
                               -(p.get("benefit_spread", 0) or 0)), reverse=True)
     why = next((w for w in why_list if w.strip()), "")[:600]
-    top = picks[:top]
-    warn("Top%d 合成排序: %s" % (
-        top and len(top) or 0,
-        " ".join(f"{p['code']}:{p['comp']['total']}"
-                 f"({'出现' + str(p['n_samples']) + '/' + str(p['n_runs']) + '次'})"
-                 for p in top)))
-    return top, why
+    return picks[:top], why
 
 
 def sort_picks(picks: List[dict]) -> List[dict]:
@@ -718,12 +712,30 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
     if misses > 15:
         warn(f"主营补拉 {misses} 次（THS 逐只 HTTP，正常范围）")
 
-    picks, why_these = score(event, cands, top=top, warn=warn)
-    if not picks and cands:
+    # 多打 3 只候补：估值/市值门槛剔掉的由后位补上，避免 5 只变 4 只
+    ranked, why_these = score(event, cands, top=top + 3, warn=warn)
+    if not ranked and cands:
         raise EventLLMError("事件候选非空但打分结果为空")
+
+    # 估值/市值闸（方案借自 WorkBuddy「不买 30 亿以下」+ 估值硬约束）
+    from src.event.valuation import fetch_valuation, apply_to_picks
+    val = fetch_valuation([p["code"] for p in ranked], warn=warn)
+    would_in = {p["code"] for p in ranked[:top]}
+    picks = apply_to_picks(ranked, val, warn=warn)[:top]
+    dropped_val = [
+        {"code": p["code"], "name": p.get("name", ""), "reason": p["dropped_reason"]}
+        for p in ranked if p.get("dropped_reason") and p["code"] in would_in]
+    warn("Top%d 合成排序: %s" % (
+        len(picks),
+        " ".join(f"{p['code']}:{p['comp']['total']}"
+                 f"({'出现' + str(p['n_samples']) + '/' + str(p['n_runs']) + '次'})"
+                 for p in picks)))
     picks_by_code = {p["code"] for p in picks}
     prots_missing = [p for p in prots if p["code"] not in picks_by_code]
     return {"source": src_label, "boards": boards, "picks": picks,
             "prots_missing": prots_missing, "n_cands": len(cands),
             "why_these_stocks": why_these,
-            "deep_dive": deep_dive(event, picks, warn=warn)}
+            "deep_dive": deep_dive(event, picks, warn=warn),
+            "valuation": {k: v for k, v in val.items()
+                          if k in {p["code"] for p in picks}},
+            "dropped_valuation": dropped_val}

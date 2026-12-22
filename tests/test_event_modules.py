@@ -217,7 +217,7 @@ def test_event_context_markdown_structure():
                                        "benefit_raw": [85], "benefit_spread": 0})
     md2 = event_context_markdown(ctx2)
     assert "1/3 次采样出现" in md2 and "⚠️位次不稳" in md2
-    assert "## 📐 分数口径" in md and "未纳入" in md   # 口径与数据边界必须写进卡片
+    assert "## 📐 分数口径" in md and "EVENT_MIN_MCAP_YI" in md  # 口径与门槛写进卡片
     assert "未进 Top" in md          # prots_missing 警示
     assert "受益逻辑" in md and "受损逻辑" not in md
 
@@ -550,3 +550,147 @@ def test_markdown_renders_deepdive_sections():
     assert "💰 钱先到哪个环节" in md and "上游零部件·吃铲子" in md
     assert "## 🚩 什么会让我们错" in md and "英伟达改自研载板" in md
     assert "卡位：主营含封装基板" in md
+
+
+# ---------- 估值/市值双源（valuation） ----------
+from src.event import valuation as V  # noqa: E402
+
+
+def test_code_mapping_marks_non_a_share_and_bj():
+    assert V.to_tdx_code("600938") == "600938.SH"
+    assert V.to_tdx_code("002938") == "002938.SZ"
+    assert V.to_tdx_code("832566") == "832566.BJ"
+    assert V.to_tdx_code("hk00700") is None and V.to_tdx_code("AAPL") is None
+    assert V.to_tdx_code("2330.TW") is None
+    assert V.to_tx_code("688498") == "sh688498"
+
+
+def _tx_payload(entries):
+    """按实测索引造腾讯报文（44=流通市值亿、45=总市值亿，别和网上教程的标反版混）。"""
+    lines = []
+    for tx, name, price, pe_ttm, pe_static, pb, fmc, tmc, ts in entries:
+        f = [""] * 60
+        f[V.TX_NAME], f[V.TX_PRICE], f[V.TX_TIME] = name, price, ts
+        f[V.TX_PE_TTM], f[V.TX_PE_STATIC], f[V.TX_PB] = pe_ttm, pe_static, pb
+        f[V.TX_FLOAT_MCAP], f[V.TX_TOTAL_MCAP] = fmc, tmc
+        lines.append(f'v_{tx}="' + "~".join(f) + '"')
+    return ";".join(lines).encode("gbk")
+
+
+class _Resp:
+    def __init__(self, body):
+        self._b = body
+
+    def read(self):
+        return self._b
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_fetch_tencent_parses_measured_indexes(monkeypatch):
+    body = _tx_payload([("sh600938", "中国海油", "30.18", "10.30", "9.03", "1.69",
+                         "902.38", "14344.54", "20261222161452"),
+                        ("bj832566", "梓橦宫", "17.37", "30.53", "34.33", "2.90",
+                         "19.51", "25.27", "20261222090000")
+                        ]) + b';v_sz000001="a~b~c"'   # 字段不足的残缺行：必须丢弃，不能当 0 用
+    monkeypatch.setattr(V.urllib.request, "urlopen", lambda req, timeout=0: _Resp(body))
+    got = V.fetch_tencent(["600938", "832566", "000001"])
+    assert set(got) == {"600938", "832566"}      # 短报文丢弃而不是当 0 处理
+    cno = got["600938"]
+    assert cno["pe_ttm"] == 10.30 and cno["pb"] == 1.69
+    assert cno["float_mcap_yi"] == 902.38 and cno["mcap_yi"] == 14344.54
+    assert cno["asof"] == "20261222" and cno["src"] == "腾讯"
+
+
+def test_fetch_valuation_merges_per_field(monkeypatch):
+    """TQ 有股息率/北交所缺数 → 逐字段补洞，不整只覆盖。"""
+    monkeypatch.setattr(V, "fetch_tdx", lambda codes, warn=None: {
+        "600938": {"pe_ttm": 10.13, "pe_dyn": 9.03, "pb": 1.69, "dy_ratio": 4.35,
+                   "mcap_yi": 14344.54, "float_mcap_yi": 902.38,
+                   "mainbiz": "油气销售", "asof": "20261222", "src": "TQ Local"}})
+    monkeypatch.setattr(V, "fetch_tencent", lambda codes, warn=None: {
+        "600938": {"pe_ttm": 10.30, "pb": 1.69, "mcap_yi": 14344.54,
+                   "float_mcap_yi": 902.38, "asof": "20261222", "src": "腾讯"},
+        "832566": {"pe_ttm": 30.53, "pb": 2.90, "mcap_yi": 25.27,
+                   "float_mcap_yi": 19.51, "asof": "20261222", "src": "腾讯"}})
+    m = V.fetch_valuation(["600938", "832566"], warn=lambda m: None)
+    assert m["600938"]["pe_ttm"] == 10.13          # 主源优先，不被备源覆盖
+    assert m["600938"]["dy_ratio"] == 4.35          # 备源没有的字段保留
+    assert m["600938"]["mainbiz"] == "油气销售"
+    assert "TQ Local" in m["600938"]["src"] and "腾讯" in m["600938"]["src"]
+    assert m["832566"]["src"] == "腾讯"             # 北交所只有备源有数
+
+
+def test_valuation_unavailable_does_not_drop(monkeypatch):
+    monkeypatch.setattr(V, "fetch_tdx", lambda codes, warn=None: {})
+    monkeypatch.setattr(V, "fetch_tencent", lambda codes, warn=None: {})
+    warns = []
+    m = V.fetch_valuation(["600938"], warn=warns.append)
+    assert m == {} and any("不可用" in w for w in warns)
+    picks = [{"code": "600938", "name": "x"}]
+    assert V.apply_to_picks(picks, m, warn=lambda m: None) == picks
+    assert picks[0]["val_missing"] is True          # 缺失要标出来，不能当通过
+
+
+def test_mcap_gate_drops_only_on_real_number(monkeypatch):
+    monkeypatch.setenv("EVENT_MIN_MCAP_YI", "30")
+    monkeypatch.delenv("EVENT_PE_MAX", raising=False)
+    picks = [{"code": "832566", "name": "小盘"}, {"code": "600938", "name": "大盘"},
+             {"code": "688498", "name": "亏损"}]
+    val = {"832566": {"mcap_yi": 25.27, "pe_ttm": 30.53},
+           "600938": {"mcap_yi": 14344.54, "pe_ttm": 10.13}}   # 688498 无数据
+    kept = V.apply_to_picks(picks, val, warn=lambda m: None)
+    assert [p["code"] for p in kept] == ["600938", "688498"]
+    d = [p for p in picks if p.get("dropped_reason")][0]
+    assert "25.27" in d["dropped_reason"] and d["code"] == "832566"
+
+
+def test_pe_gate_off_by_default_and_ignores_negative_pe(monkeypatch):
+    monkeypatch.delenv("EVENT_PE_MAX", raising=False)
+    monkeypatch.setenv("EVENT_MIN_MCAP_YI", "0")
+    picks = [{"code": "1", "name": "高PE"}, {"code": "2", "name": "亏损"}]
+    val = {"1": {"pe_ttm": 515.0, "mcap_yi": 900.0}, "2": {"pe_ttm": -12.0, "mcap_yi": 800.0}}
+    assert len(V.apply_to_picks(picks, val, warn=lambda m: None)) == 2   # 默认不启用 PE 闸
+    monkeypatch.setenv("EVENT_PE_MAX", "100")
+    kept = V.apply_to_picks(picks, val, warn=lambda m: None)
+    assert [p["code"] for p in kept] == ["2"]      # 负 PE（亏损）不用 PE 杀
+
+
+def test_markdown_valuation_line_and_gate_note():
+    ctx = _fake_ctx()
+    ctx["screen"]["valuation"] = {"002938": {"pe_ttm": 28.0, "pe_dyn": 29.91, "pb": 2.79,
+                                             "dy_ratio": 2.19, "mcap_yi": 976.15,
+                                             "float_mcap_yi": 974.42, "asof": "20261222",
+                                             "src": "TQ Local+腾讯"}}
+    ctx["screen"]["picks"][0]["val"] = ctx["screen"]["valuation"]["002938"]
+    ctx["screen"]["dropped_valuation"] = [
+        {"code": "832566", "name": "梓橦宫", "reason": "总市值 25.27 亿 < 门槛 30 亿"}]
+    md = event_context_markdown(ctx)
+    assert "估值：28(TTM)｜29.91(动)｜2.79PB｜2.19%股息" in md   # 标签写法固定，防回归
+    assert "28(TTM)" in md and "29.91(动)" in md and "2.79PB" in md
+    assert "2.19%股息" in md and "总市值 976亿" in md and "流通 974亿" in md
+    assert "TQ Local+腾讯，2026-12-22" in md
+    assert "门槛剔除 梓橦宫（832566）：总市值 25.27 亿" in md
+    assert "估值不可用" in md                        # 没取到的那只必须自己承认
+
+
+def test_yi_unit_scaling():
+    from src.event.api import _yi
+    assert _yi(14344.54) == "1.43万亿" and _yi(976.15) == "976亿"
+    assert _yi(25.27) == "25.3亿" and _yi(None) is None
+
+
+def test_valuation_line_labels_loss_and_no_dividend():
+    ctx = _fake_ctx()
+    ctx["screen"]["picks"][0].update({"val": {"pe_ttm": -7.6, "pe_dyn": -18.31,
+                                              "pb": 2.46, "dy_ratio": 0.0,
+                                              "mcap_yi": 78.7, "asof": "20261222",
+                                              "src": "TQ Local+腾讯"},
+                                      "val_missing": False})
+    md = event_context_markdown(ctx)
+    assert "PE不适用(亏损)" in md and "-7.6" not in md      # 负 PE 不是「便宜」，要说明
+    assert "无分红" in md and "0%股息" not in md

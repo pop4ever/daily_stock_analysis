@@ -1,0 +1,237 @@
+"""事件驱动的估值/市值快照：通达信 TQ Local 主源 + 腾讯财经备源。
+
+为什么两个源（都实测过，2026-12-22）：
+
+- **TDX TQ Local**（AM02 通达信客户端 `127.0.0.1:17709`，本机 18709 ssh 隧道）：字段最全
+  （`DynaPE`/`StaticPE_TTM`/`MorePE`/`PB_MRQ`/`DYRatio`/`Zsz` 总市值亿/`Ltsz` 流通亿/
+  `MainBusiness`/`ReportDate`），本地取数 0.01s/只。代价：依赖 Windows 客户端在线；
+  北交所 `832566.BJ` 实测返回 `null`。
+- **腾讯财经 `qt.gtimg.cn`**：公网零鉴权、一次批量多只、北交所也有数。字段少但够门槛用。
+
+**口径不通用**（同名不同值）：实测 600938 时 TDX `DynaPE=9.03` 等于腾讯 `PE静[52]=9.03`，
+而 TDX `StaticPE_TTM=10.13` 对腾讯 `PE_TTM[39]=10.30`（报告期基准不同）。
+所以每个数都带 `src` 与数据日期，跨源不混算。
+
+判据纪律：**取不到数 ≠ 没问题**。缺失只标 ⚠️，绝不因缺数据剔除股票（见
+技能 verify-your-own-fix 的「读不到必须非零/不可判定」条）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import urllib.request
+from typing import Callable, Dict, List, Optional
+
+# ── 通达信 TQ Local（与 scripts/sync_tdx_concepts.py 共用 ssh master）──
+TDX_SSH_HOST = os.environ.get("TDX_SSH_HOST", "win11")
+TDX_LOCAL_PORT = int(os.environ.get("TDX_LOCAL_PORT", "18709"))
+TDX_REMOTE_PORT = int(os.environ.get("TDX_REMOTE_PORT", "17709"))
+TDX_CTL = os.environ.get("TDX_TUNNEL_CTL", "/tmp/tdx_concept_tunnel_ctl")
+TDX_URL = f"http://127.0.0.1:{TDX_LOCAL_PORT}/"
+# get_more_info 的字段清单（写死要的，别拉全 92 个字段）
+TDX_FIELDS = ["DynaPE", "StaticPE_TTM", "PB_MRQ", "DYRatio", "Zsz", "Ltsz",
+              "MainBusiness", "HqDate", "ReportDate"]
+
+# ── 腾讯财经字段索引（实测校准，2026-12-22：44=流通市值、45=总市值，
+#    网上多数教程标反；43 是振幅不是 PB）──
+TX_NAME, TX_PRICE, TX_TIME = 1, 3, 30
+TX_PE_TTM, TX_PE_STATIC, TX_PB = 39, 52, 46
+TX_FLOAT_MCAP, TX_TOTAL_MCAP = 44, 45   # 单位：亿元
+TX_TIMEOUT = float(os.environ.get("EVENT_VALUATION_TIMEOUT", "15"))
+
+
+def to_tdx_code(code: str) -> Optional[str]:
+    """600938 → 600938.SH；非 A 股返回 None。"""
+    c = str(code or "").strip().upper().replace(".SH", "").replace(".SZ", "").replace(".BJ", "")
+    if c.startswith("HK") or c.startswith("US") or "." in c:
+        return None
+    if not c.isdigit() or len(c) != 6:
+        return None
+    if c[0] in "569":
+        return f"{c}.SH"
+    if c[0] in "03":
+        return f"{c}.SZ"
+    if c[0] in "48":
+        return f"{c}.BJ"
+    return None
+
+
+def to_tx_code(code: str) -> Optional[str]:
+    """600938 → sh600938；非 A 股返回 None。"""
+    tc = to_tdx_code(code)
+    if not tc:
+        return None
+    return {"SH": "sh", "SZ": "sz", "BJ": "bj"}[tc.split(".")[1]] + tc.split(".")[0]
+
+
+def _f(v) -> Optional[float]:
+    try:
+        x = float(str(v).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+    return x if x == x and abs(x) != float("inf") else None
+
+
+def _num_key(p: Dict[str, Optional[float]], *keys) -> Optional[float]:
+    for k in keys:
+        if p.get(k) is not None:
+            return p[k]
+    return None
+
+
+# ── 主源：通达信 TQ Local ──
+def _tunnel_up() -> bool:
+    """复用已有 ssh master；没有就起一个。5s 内起不来当作不可用。"""
+    probe = (f"curl -s --connect-timeout 2 -X POST {TDX_URL} "
+             "-H 'Content-Type: application/json; charset=utf-8' "
+             '-d \'{"id":0,"method":"get_sector_list","params":{"list_type":0}}\' '
+             "| head -c 20")
+    try:
+        if subprocess.run(["bash", "-c", probe], capture_output=True,
+                          timeout=6).stdout.strip():
+            return True
+        subprocess.run(
+            ["ssh", "-M", "-S", TDX_CTL, "-f", "-N",
+             "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=5",
+             "-o", "BatchMode=yes",
+             f"-L{TDX_LOCAL_PORT}:127.0.0.1:{TDX_REMOTE_PORT}", TDX_SSH_HOST],
+            capture_output=True, timeout=12)
+        return bool(subprocess.run(["bash", "-c", probe], capture_output=True,
+                                   timeout=6).stdout.strip())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def fetch_tdx(codes: List[str], warn: Callable[[str], None] = lambda m: None) -> Dict[str, dict]:
+    """返回 {原代码: {pe_ttm, pe_dyn, pb, dy_ratio, mcap_yi, float_mcap_yi, mainbiz, asof}}。"""
+    out: Dict[str, dict] = {}
+    if os.environ.get("EVENT_TDX_ENABLED", "true").lower() in ("0", "false", "no"):
+        return out
+    pairs = [(c, to_tdx_code(c)) for c in codes]
+    pairs = [(c, t) for c, t in pairs if t]
+    if not pairs or not _tunnel_up():
+        warn("TQ Local 不可达（客户端未在线/隧道失败），估值改用腾讯备源")
+        return out
+    for code, tcode in pairs:
+        try:
+            body = json.dumps({"id": 1, "method": "get_more_info",
+                               "params": {"stock_code": tcode, "field_list": TDX_FIELDS}}).encode()
+            req = urllib.request.Request(TDX_URL, data=body,
+                                         headers={"Content-Type": "application/json; charset=utf-8"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                d = json.loads(r.read().decode("utf-8", "replace"))
+            res = d.get("result") or {}
+            v = res.get("Value") or (res if res.get("DynaPE") else None)
+            if not isinstance(v, dict) or not v:
+                continue      # 北交所/未下载数据的标的：TQ 回 null，静默跳过由备源补
+            out[code] = {
+                "pe_ttm": _f(v.get("StaticPE_TTM")),
+                "pe_dyn": _f(v.get("DynaPE")),
+                "pb": _f(v.get("PB_MRQ")),
+                "dy_ratio": _f(v.get("DYRatio")),
+                "mcap_yi": _f(v.get("Zsz")),
+                "float_mcap_yi": _f(v.get("Ltsz")),
+                "mainbiz": str(v.get("MainBusiness") or "")[:40] or None,
+                "asof": str(v.get("HqDate") or ""),
+                "src": "TQ Local",
+            }
+        except Exception as e:  # noqa: BLE001
+            warn(f"TQ Local {code} 取数失败 {type(e).__name__}: {str(e)[:60]}")
+    return out
+
+
+# ── 备源：腾讯财经 ──
+def fetch_tencent(codes: List[str], warn: Callable[[str], None] = lambda m: None) -> Dict[str, dict]:
+    out: Dict[str, dict] = {}
+    pairs = [(c, to_tx_code(c)) for c in codes]
+    pairs = [(c, t) for c, t in pairs if t]
+    if not pairs:
+        return out
+    try:
+        url = "https://qt.gtimg.cn/q=" + ",".join(t for _, t in pairs)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=TX_TIMEOUT) as r:
+            text = r.read().decode("gbk", "replace")
+    except Exception as e:  # noqa: BLE001
+        warn(f"腾讯估值源失败 {type(e).__name__}: {str(e)[:80]}")
+        return out
+    by_tx = {t: c for c, t in pairs}
+    for line in text.split(";"):
+        if "=" not in line or '"' not in line:
+            continue
+        head, payload = line.split("=", 1)
+        tx = head.strip().split("_")[-1]
+        f = payload.strip().strip('"').split("~")
+        if len(f) <= TX_TOTAL_MCAP or not f[TX_PRICE]:
+            continue
+        out[by_tx.get(tx, tx)] = {
+            "pe_ttm": _f(f[TX_PE_TTM]),
+            "pe_dyn": None,
+            "pb": _f(f[TX_PB]),
+            "dy_ratio": None,
+            "mcap_yi": _f(f[TX_TOTAL_MCAP]),
+            "float_mcap_yi": _f(f[TX_FLOAT_MCAP]),
+            "mainbiz": None,
+            "asof": f[TX_TIME][:8] if len(f) > TX_TIME else "",
+            "src": "腾讯",
+        }
+    return out
+
+
+def fetch_valuation(codes: List[str], warn: Callable[[str], None] = print) -> Dict[str, dict]:
+    """主源打底，备源**逐字段补洞**（不整只覆盖，避免把 TQ 的股息率弄丢）。"""
+    merged = {c: dict(v) for c, v in fetch_tdx(codes, warn=warn).items()}
+    for c, v in fetch_tencent(codes, warn=warn).items():
+        cur = merged.setdefault(c, {})
+        for k, val in v.items():
+            if cur.get(k) in (None, "") and val not in (None, ""):
+                cur[k] = val
+        if cur:
+            srcs = {s for s in (merged[c].get("src"), v.get("src")) if s}
+            merged[c]["src"] = "+".join(sorted(srcs))
+    got = [c for c, v in merged.items() if _num_key(v, "pe_ttm", "mcap_yi")]
+    if not got:
+        warn("估值数据全部不可用——本轮卡片将标注「估值不可用」，不做任何剔除")
+    return merged
+
+
+def apply_to_picks(picks: List[dict], val: Dict[str, dict], warn=print) -> List[dict]:
+    """挂估值到 picks，并按门槛剔除。
+
+    - 市值门槛 `EVENT_MIN_MCAP_YI`（默认 30 亿，来自方案「不买 30 亿以下」）：
+      **只在市值真的取到**时才剔。取不到不剔——缺数据不是小盘证据。
+    - PE 上限 `EVENT_PE_MAX`（默认 0 = 关闭）：事件语境下「多少倍算贵」没有客观线，
+      亏损股 PE 为负也不该用 PE 杀；给了正数才生效。
+    被剔的记进 `pick['dropped_reason']` 并由调用方渲染，不静默消失。
+    """
+    try:
+        min_mcap = float(os.environ.get("EVENT_MIN_MCAP_YI", "30"))
+    except ValueError:
+        min_mcap = 30.0
+    try:
+        pe_max = float(os.environ.get("EVENT_PE_MAX", "0"))
+    except ValueError:
+        pe_max = 0.0
+
+    kept: List[dict] = []
+    dropped: List[dict] = []
+    for p in picks:
+        v = val.get(str(p.get("code"))) or {}
+        p["val"] = v
+        if not v:
+            p["val_missing"] = True
+        mcap = _num_key(v, "mcap_yi")
+        pe = _num_key(v, "pe_ttm")
+        reason = None
+        if mcap is not None and mcap < min_mcap:
+            reason = f"总市值 {mcap:g} 亿 < 门槛 {min_mcap:g} 亿"
+        elif pe_max > 0 and pe is not None and pe > 0 and pe > pe_max:
+            reason = f"PE-TTM {pe:g} > 上限 {pe_max:g}"
+        (dropped if reason else kept).append(p)
+        if reason:
+            p["dropped_reason"] = reason
+    if dropped:
+        warn("估值/市值门槛剔除 " + "；".join(
+            f"{p.get('name')}({p.get('code')}) {p['dropped_reason']}" for p in dropped))
+    return kept

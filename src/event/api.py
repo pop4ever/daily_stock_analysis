@@ -6,6 +6,7 @@ event_context_markdown(ctx) → 报告/推送用的「事件驱动」块（纯�
 """
 from __future__ import annotations
 
+import traceback
 import os
 from datetime import datetime
 from typing import Callable, Optional
@@ -31,7 +32,8 @@ def run_event_screen(hours: int = 6, top: int = 5, rank: int = 1,
     try:
         res = mapping_screen(event, top=top, min_cands=min_cands, warn=warn)
     except Exception as e:  # noqa: BLE001
-        raw = str(getattr(e, "raw", "") or "")[:400]
+        raw = (str(getattr(e, "raw", "") or "")[:400]
+                 + "\n" + traceback.format_exc()[-1500:])
         warn(f"事件映射失败: {type(e).__name__}: {e}"
              + (f" | raw: {raw}" if raw else ""))
         return None
@@ -72,7 +74,8 @@ def run_event_probe(hours: int = 6, top: int = 5, max_ranks: int = 3,
         try:
             res = mapping_screen(event, top=top, min_cands=min_cands, warn=warn)
         except Exception as e:  # noqa: BLE001
-            raw = str(getattr(e, "raw", "") or "")[:400]
+            raw = (str(getattr(e, "raw", "") or "")[:400]
+                 + "\n" + traceback.format_exc()[-1500:])
             warn(f"事件映射失败: {type(e).__name__}: {e}"
                  + (f" | raw: {raw}" if raw else ""))
             return None
@@ -99,6 +102,55 @@ def _news_link_line(n: dict) -> str:
         if u:
             parts.append(f"[在{s}搜索原文]({u})")
     return ("🔗 " + "｜".join(parts)) if parts else ""
+
+
+def _smp_render(p, ev_txt, raw, comp, lines):
+    """受益分采样明细：中位数 + 原始多次 + 极差 + 覆盖率，缺项就不写该段。"""
+    n_s, n_r = p.get("n_samples"), p.get("n_runs")
+    partial = n_s is not None and n_r and n_s < n_r
+    cover = (f"（{n_s}/{n_r} 次采样出现，本次 " if partial else f"（{n_s} 次 ")
+    smp = (f"受益分中位 {round(float(p.get('benefit_median', 0) or 0), 1)}"
+           f"{cover}{raw}"
+           f"，极差 {p.get('benefit_spread', 0)}"
+           f"{'，⚠️位次不稳' if comp.get('unstable') else ''}）")
+    lines.append(f"   - {ev_txt}｜{smp}")
+
+
+def _yi(v):
+    """亿元金额：过万亿改「万亿」，其余按量级收敛小数位。"""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    if x >= 10000:
+        return f"{x / 10000:.2f}万亿"
+    return f"{x:.0f}亿" if x >= 100 else f"{x:.1f}亿"
+
+
+def _val_line(p: dict) -> str:
+    v = p.get("val") or {}
+    if p.get("val_missing") or not v:
+        return "⚠️ 估值不可用（TQ Local 与腾讯均未取到），本只未过市值门槛判定"
+
+    def n(key, unit=""):
+        x = v.get(key)
+        if not isinstance(x, (int, float)):
+            return None
+        if key.startswith("pe") and x <= 0:
+            return "PE不适用(亏损)" if key == "pe_ttm" else None
+        if key == "dy_ratio" and x == 0:
+            return "无分红"
+        return f"{x:g}{unit}"
+
+    parts = [x for x in (n("pe_ttm", "(TTM)"), n("pe_dyn", "(动)"), n("pb", "PB"),
+                         n("dy_ratio", "%股息"), _yi(v.get("mcap_yi")) and
+                         f"总市值 {_yi(v.get('mcap_yi'))}",
+                         _yi(v.get("float_mcap_yi")) and
+                         f"流通 {_yi(v.get('float_mcap_yi'))}") if x]
+    tail = f"（{v.get('src', '?')}"
+    tail += f"，{v['asof'][:4]}-{v['asof'][4:6]}-{v['asof'][6:8]}" if v.get("asof") else ""
+    tail += "）"
+    return "估值：" + "｜".join(parts) + tail
 
 
 def event_context_markdown(ctx: dict) -> str:
@@ -190,14 +242,10 @@ def event_context_markdown(ctx: dict) -> str:
         raw = "/".join(str(x) for x in (p.get("benefit_raw") or []))
         ev_txt = (f'证据："{ev.get("anchor")}" 逐字命中{ev.get("core_tier", "主营")}'
                   if ev.get("verified") else "⚠️ 无主营证据（模型摘录的词未在主营原文中找到）")
-        n_s, n_r = p.get("n_samples"), p.get("n_runs")
-        partial = n_s is not None and n_r and n_s < n_r
-        cover = (f"（{n_s}/{n_r} 次采样出现，本次 " if partial else f"（{n_s} 次 ")
-        smp = (f"受益分中位 {round(float(p.get('benefit_median', 0) or 0), 1)}"
-               f"{cover}{raw}"
-               f"，极差 {p.get('benefit_spread', 0)}"
-               f"{'，⚠️位次不稳' if comp.get('unstable') else ''}）")
-        lines.append(f"   - {ev_txt}｜{smp}")
+        if p.get("n_samples") is None and p.get("benefit_median") is None:
+            lines.append("   - ⚠️ 本轮未见该只的采样明细（打分未返回或不完整）")
+        else:
+            _smp_render(p, ev_txt, raw, comp, lines)
         detail = []
         if p.get("logic"):
             detail.append(f"传导：{p['logic']}")
@@ -209,6 +257,9 @@ def event_context_markdown(ctx: dict) -> str:
             detail.append(f"排位：{p['rank_note']}")
         if detail:
             lines.append("   - " + "｜".join(detail))
+        lines.append("   - " + _val_line(p))
+    for d in scr.get("dropped_valuation", []) or []:
+        lines.append(f"⚠️ 门槛剔除 {d.get('name')}（{d.get('code')}）：{d.get('reason')}")
     for p in scr.get("prots_missing", []):
         lines.append(f"⚠️ 事件主体 {p.get('name')}（{p.get('code')}）未进 Top，见个股报告复核")
 
@@ -228,8 +279,15 @@ def event_context_markdown(ctx: dict) -> str:
     lines.append("环节受益是模型判断，已取 **3 次采样中位数**并公示极差——"
                  "实测单次打分同只股票极差中位 7 分、最坏 22 分，极差 >10 标「位次不稳」。")
     lines.append("直接性看代码事实：是否被新闻点名、命中几个相关板块。")
-    lines.append("**未纳入**：估值/PE、市值门槛（方案里有，但本地无字段、"
-                 "免费源无该列且东财接口易限流，不塞不稳定数据源）。")
+    lines.append("估值与市值来自**通达信 TQ Local（AM02 客户端）主源 + 腾讯财经备源**，"
+                 "逐字段互补（北交所只有腾讯有数），每个数标来源与数据日期；"
+                 "两源口径不同（实测 600938：TQ 动PE 9.03 = 腾讯静PE 9.03，"
+                 "TQ PE-TTM 10.13 对腾讯 10.30），所以不跨源混算。")
+    lines.append("**门槛**：总市值 < 30 亿剔除（方案「不买 30 亿以下」，"
+                 "可用 `EVENT_MIN_MCAP_YI` 调）；**PE 上限默认关闭**"
+                 "（`EVENT_PE_MAX`）——事件语境下「多少倍算贵」没有客观线，"
+                 "且亏损股 PE 为负会把好标的误杀，给了正数才生效。"
+                 "**取不到估值不剔除**，只在卡片标 ⚠️。")
     return "\n".join(lines)
 
 
