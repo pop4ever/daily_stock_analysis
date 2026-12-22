@@ -222,3 +222,47 @@ L3 兜底：LLM 提名 + 同花顺主营接地（Phase 0 已验证：45/45 接�
 - **MATCH 法案的方向判定两轮不一致**（Phase 0 判国产替代[利好]，S3 判情绪拖累[利空]）——同一事件两种读法都对，说明**多空两可的事件类**需要输出「多空双向解读」或双名单，Phase 2 设计时处理。
 - 东财封禁期间**从 mini 侧不再做任何 push2 探测**（O2/O3 落实）：唯一例外是升级后的一次性 fail-fast 验证（`Push2RateLimitError` 正确抛出）。
 - 快照新鲜度门 = 7 天（过期自动降级新浪，spike 里已实现）；launchd 失败告警走飞书（每天至多一条，防打爆配额）。
+
+
+## 10. Phase 1+2 工程化记录（2026-12-22 夜，`src/event/` 包）
+
+**产物**：`src/event/{llm,discovery,mapping}.py`（各 ~150-350 行）+
+`scripts/run_event_screen.py`（CLI）+ `tests/test_event_modules.py`（12 用例全绿，无网络依赖：
+LLM/akshare/隧道全部注入或隔离）。spike 保留作 Phase 0 存档（文件头已标注归档）。
+
+设计要点（相对 spike 的差异）：
+- **llm.py**：不复用 analyzer 的 router（与审计/取消/channel 深耦），自带轻客户端，
+  读同款 `LLM_CUSTOM_*` 渠道变量，本地用 `DSA_LLM_URL/DSA_LLM_MODEL` 兜底 → 换模型两处口径一致。
+  空 content + reasoning → 自动带 `chat_template_kwargs.enable_thinking=false` 重试一次。
+- **discovery.py**：修复 spike 潜伏 bug——财联社的日期/时刻分列，只读「发布时间」会把
+  20 条全判"无时间戳"丢弃；`norm_title` 的 `^【.*?】` 前缀剥离会把整段标题在括号里的键删空（单测抓出）。
+  `priced_in`(0-100) → `priced_tier` 三档（锚点写进 prompt）；`direction` 加「多空分化」+双叙事。
+- **mapping.py**：粗筛多轮收敛到 target=60（首版"宁保守保留"令 1586→1155 等于没筛，
+  改成每批硬预算+超限再筛一轮）；打分池上限 60 + picks 缺失/为空必须 raise（首版实跑曾
+  **静默出空结果**）；主营 30 天持久缓存 + 单轮 200 次 HTTP 保险丝。
+
+**端到端实跑（今日 3 事件，全部当天真实新闻）**：
+
+| 事件 | 板块命中 | 粗筛 | Top5 人工判 |
+|---|---|---|---|
+| 发改委 8 部门民企参与重大项目（政策/利好） | 低空经济/商业航天/算力租赁 | 1030→60（2 轮） | 相关，主营锚定（中科星图/软通动力/神州数码…） |
+| 揖斐电产能售罄反驳 AI 降温论（产品/利好） | PCB概念/先进封装/存储芯片 | 510→60（1 轮） | **精准**：兴森/深南（ABF/BT 载板）95 分 |
+| 小鹏 Robotaxi 开放运营（产品/利好） | 无人驾驶/车联网/汽车电子 | 805→60（1 轮） | 精准：线控底盘/高精地图/激光雷达/感知系统 |
+
+耗时 138~324s/轮。事件主体定位验证：鹏鼎控股/深南电路/兴森科技 3/3 定位成功；
+`小鹏汽车`（港股）返回空是**正确**行为（D1 决策：仅 A股）。
+
+**工程化当晚踩的三个真 bug（全被"实跑+护栏"抓出，留档防再犯）**：
+1. `max_tokens` 截断的回包被宽容提取退化成"单个内层对象"→ picks 静默空。
+   修：`repair_truncated()`（补闭合括号/引号）+ score picks 缺失必 raise。
+2. `_tdx_rpc` 把 URL 传给 `-X`（curl 报 "no URL specified"），`except: return None` 吞错一整晚，
+   表象是"隧道挂了"，实际隧道无辜（还误杀过一条健康隧道）。修：`-X POST URL` 分开 + rc≠0 必打日志。
+3. LLM 打分回包重复输出同一代码（炬光科技×2）。修：score 按码去重（首见保留）。
+
+隧道卫生：`ExitOnForwardFailure=yes` + `ServerAlive 15s`（半开死链自断）+ 18709 僵尸自愈
+（杀占用者重开）；同步脚本 `sync_tdx_concepts.py` 同步加固。
+
+**下一步 = Phase 3**：`main.py --mode event`（事件选股结果喂进现有 --stocks 分析入口，
+天然继承补跑/推送/artifact）+ workflow 的 mode choice 加 `event`；事件上下文块进报告头（不动
+analyzer 的 JSON schema，走 formatter 层）。Phase 1 的 3 天验收（priced_tier vs 次日板块表现）
+从 Phase 3 的每日运行日志里取数核对。

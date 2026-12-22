@@ -1,0 +1,550 @@
+# -*- coding: utf-8 -*-
+"""段2 事件→股票：板块候选 → 事件主体 → 粗筛 → 主营接地 → 关联打分。
+
+三层映射（计划 §8.3）：
+  L1 TDX 快照（data/concept_map.json，sync_tdx_concepts.py 每日 17:00 更新）
+  L2 新浪概念（akshare，本机可达；L1 过期/缺失时兜底）
+  L3 LLM 提名 + 主营接地（板�块接不住时；同时是存在性校验）
+
+打分纪律（结构性保证，不是 prompt 恳求）：打分器的输入字段里没有技术面/基本面/行情数据，
+它们只在段3（DSA 每股分析）里出现。主营文本是唯一事实锚（防幻觉关联）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Dict, List, Optional, Tuple
+
+from .discovery import call_with_timeout
+from .llm import EventLLMError, chat_json
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+CONCEPT_MAP = os.path.join(REPO, "data", "concept_map.json")
+BIZ_CACHE = os.path.join(REPO, "data", "main_business_cache.json")
+BIZ_TTL_DAYS = 30
+TDX_LOCAL_PORT = 18709
+TDX_CTL = "/tmp/event_tdx_ctl"
+
+
+# ---------- L1 快照 / L2 新浪 ----------
+def classify_board_code(code: str) -> str:
+    try:
+        n = int(str(code).split(".")[0])
+    except (ValueError, TypeError):
+        return "other"
+    if n >= 881000:
+        return "industry"
+    if 880201 <= n <= 880399:
+        return "region"
+    if 880400 <= n <= 880999:
+        return "concept"
+    return "special"
+
+
+def load_concept_map(path: str = CONCEPT_MAP, stale_days: int = 7,
+                     warn: Callable[[str], None] = print):
+    """返回 (板块名列表, {名: {"code","kind","stocks":[{code,name}]}}) 或 None。"""
+    if not os.path.exists(path):
+        warn("无 TDX 快照（先跑 scripts/sync_tdx_concepts.py）→ 降级新浪")
+        return None
+    try:
+        d = json.load(open(path, encoding="utf-8"))
+        ts = time.mktime(time.strptime(d["fetched_at"][:19], "%Y-%m-%dT%H:%M:%S"))
+        if time.time() - ts > stale_days * 86400:
+            warn(f"TDX 快照已过期（{d['fetched_at'][:10]}）→ 降级新浪")
+            return None
+        menu = [n for n, v in d["boards"].items() if v.get("kind") in ("concept", "industry")]
+        warn(f"TDX 快照 {d['n_boards']} 板块 / {d['n_constituents']} 成分"
+             f"（{d['fetched_at'][:16]}，菜单 {len(menu)}）")
+        return menu, d["boards"]
+    except Exception as e:
+        warn(f"快照读取失败 {type(e).__name__} → 降级新浪")
+        return None
+
+
+def _sina_fallback(warn: Callable[[str], None] = print):
+    import akshare as ak
+
+    df = call_with_timeout(ak.stock_sector_spot, kwargs={"indicator": "概念"}, seconds=60)
+    if df is None or len(df) == 0:
+        return None
+    names, label_map = [], {}
+    name_col = "板块" if "板块" in df.columns else df.columns[1]
+    for _, r in df.iterrows():
+        nm, lb = str(r[name_col]).strip(), str(r["label"]).strip()
+        if nm and lb and nm not in label_map:
+            names.append(nm)
+            label_map[nm] = lb
+    warn(f"新浪概念 {len(names)} 个（L2）")
+    return names, label_map
+
+
+def _sina_constituents(label: str) -> List[dict]:
+    import akshare as ak
+
+    df = call_with_timeout(ak.stock_sector_detail, kwargs={"sector": label}, seconds=60)
+    if df is None or len(df) == 0:
+        return []
+    out = []
+    for _, r in df.iterrows():
+        out.append({"code": str(r.get("code", "")).strip().zfill(6),
+                    "name": str(r.get("name", "")).strip()})
+    return [x for x in out if x["code"] and x["name"]]
+
+
+# ---------- 事件主体 ----------
+POST_TDX_URL = f"http://127.0.0.1:{TDX_LOCAL_PORT}/"
+
+
+def _tdx_rpc(method: str, params: dict, timeout: int = 15) -> Optional[list]:
+    body = json.dumps({"id": 1, "method": method, "params": params}).encode()
+    req = subprocess.run(
+        ["curl", "-s", "--connect-timeout", "4", "-m", str(timeout),
+         "-X", "POST", POST_TDX_URL,
+         "-H", "Content-Type: application/json; charset=utf-8",
+         "-d", body], capture_output=True, timeout=timeout + 5)
+    if req.returncode != 0 or not req.stdout:
+        # 不吞错误（2026-12-22 教训：-X 后漏了 POST 让 URL 被吃，except None 吞了
+        # 一整晚，看起来像"隧道挂了"，实际是我自己的 curl 参数错）
+        print(f"  [tdx_rpc] curl rc={req.returncode} err={req.stderr.decode()[:100]}")
+        return None
+    try:
+        d = json.loads(req.stdout)
+        return (d.get("result") or {}).get("Value")
+    except Exception as e:
+        print(f"  [tdx_rpc] 回包非 JSON: {type(e).__name__} {req.stdout[:100]}")
+        return None
+
+
+def _tunnel_ok() -> bool:
+    r = _tdx_rpc("get_sector_list", {"list_type": 0}, timeout=6)
+    return bool(r)
+
+
+SSH_OPTS = ["-o", "ExitOnForwardFailure=yes",
+            "-o", "ConnectTimeout=8",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]
+
+
+def _tunnel_open() -> bool:
+    if _tunnel_ok():
+        return True
+    for attempt in (1, 2):
+        subprocess.run(["ssh", "-M", "-S", TDX_CTL, "-f", "-N", *SSH_OPTS,
+                        f"-L{TDX_LOCAL_PORT}:127.0.0.1:17709", "win11"],
+                       capture_output=True, timeout=30)
+        for _ in range(8):
+            if _tunnel_ok():
+                return True
+            time.sleep(0.5)
+        # 18709 被占但不应答 = 僵尸 master（实测 2026-12-22 18:23：TCP 半开，
+        # 无 ServerAlive 的 -N ssh 察觉不到，占着端口让新隧道绑不上）。杀掉重开。
+        r = subprocess.run(["lsof", "-ti", f"tcp:{TDX_LOCAL_PORT}"],
+                           capture_output=True, text=True, timeout=10)
+        for pid in (r.stdout or "").split():
+            subprocess.run(["kill", pid], capture_output=True, timeout=5)
+        subprocess.run(["rm", "-f", TDX_CTL], capture_output=True, timeout=5)
+    return False
+
+
+def _tunnel_close():
+    subprocess.run(["ssh", "-S", TDX_CTL, "-O", "exit", "win11"],
+                   capture_output=True, timeout=10)
+
+
+def locate_protagonists(names: List[str],
+                        warn: Callable[[str], None] = print) -> List[dict]:
+    """新闻点名公司 → TDX get_match_stkinfo 模糊匹配（只接受名字含关键词的命中）。"""
+    names = [n for n in (names or []) if str(n).strip()]
+    if not names:
+        return []
+    if not _tdx_tunnel_open_safe(warn):
+        return []
+    try:
+        found = []
+        for kw in names:
+            rows = _tdx_rpc("get_match_stkinfo", {"key_word": kw}) or []
+            hit = next((r for r in rows if kw in str(r.get("Name", ""))), None)
+            if hit:
+                code = str(hit.get("Code", "")).split(".")[0].zfill(6)
+                if code:
+                    found.append({"code": code, "name": str(hit.get("Name", "")),
+                                  "boards": ["事件主体"], "on_hotlist": False})
+                    warn(f"事件主体: {kw} → {code} {hit.get('Name')}")
+            else:
+                warn(f"事件主体 {kw} 无名字含关键词的匹配"
+                     f"（候选: {[str(r.get('Name')) for r in rows[:3]]}）")
+        return found
+    finally:
+        _tunnel_close()
+
+
+def _tdx_tunnel_open_safe(warn) -> bool:
+    if not _tunnel_open():
+        warn("TDX 隧道不可用（AM02/TdxW 离线？），事件主体定位跳过，不阻塞")
+        return False
+    return True
+
+
+# ---------- 板块挑选 ----------
+def pick_boards(event: dict, menu: List[str],
+                warn: Callable[[str], None] = print) -> List[str]:
+    prompt = f"""真实可用的概念板块全表：
+{"、".join(menu)}
+
+事件：{event['event_summary']}（{event.get('direction', '')}）
+关键词：{event.get('sector_keywords')}
+{("受益逻辑：" + event['why_beneficiary']) if event.get('why_beneficiary') else ""}
+{("受损逻辑：" + event['why_victim']) if event.get('why_victim') else ""}
+
+从**上面这张表里**选出与事件关联最直接的 1-5 个板块名。硬要求：
+- 必须是表里逐字存在的名字，一个字都不能改；表里没有就不硬凑，返回空数组
+- 优先细分板块（'固态电池'优于'新能源汽车'）
+- 万金油板块（'华为概念'这类）不选
+
+只输出 JSON：{{"boards":["板块名"],"note":"一句话理由"}}"""
+    out = chat_json(prompt, max_tokens=400)
+    menu_set = set(menu)
+    picked = [b for b in (out.get("boards") or []) if b in menu_set]
+    rejected = [b for b in (out.get("boards") or []) if b not in menu_set]
+    if rejected:
+        warn(f"剔除菜单外板块名（LLM 编造/改字）: {rejected}")
+    if picked and out.get("note"):
+        warn(f"选板理由: {out['note']}")
+    return picked
+
+
+# ---------- 候选池 ----------
+def candidates_from_map(boards: List[str], boards_map: dict) -> List[dict]:
+    seen: Dict[str, dict] = {}
+    for b in boards:
+        for s in (boards_map.get(b, {}) or {}).get("stocks", []):
+            code = str(s.get("code", "")).split(".")[0].zfill(6)
+            if not code:
+                continue
+            if code not in seen:
+                seen[code] = {"code": code, "name": s.get("name", ""),
+                              "boards": [b], "on_hotlist": False}
+            elif b not in seen[code]["boards"]:
+                seen[code]["boards"].append(b)
+    return list(seen.values())
+
+
+def candidates_from_sina(boards: List[str], label_map: dict) -> List[dict]:
+    seen: Dict[str, dict] = {}
+    for b in boards:
+        for s in _sina_constituents(label_map[b]):
+            if s["code"] not in seen:
+                seen[s["code"]] = {"code": s["code"], "name": s["name"],
+                                   "boards": [b], "on_hotlist": False}
+            elif b not in seen[s["code"]]["boards"]:
+                seen[s["code"]]["boards"].append(b)
+    return list(seen.values())
+
+
+# ---------- 粗筛（§9 必修问题：大板块把候选池撑到 1586 只，任意截断是运气） ----------
+def coarse_filter(event: dict, cands: List[dict], batch: int = 150, target: int = 60,
+                  max_rounds: int = 3,
+                  llm_json: Optional[Callable] = None,
+                  warn: Callable[[str], None] = print) -> List[dict]:
+    """多轮批量 LLM 粗筛，把候选收敛到 ≤ target。事件主体豁免；批失败 fail-open 整批保留。
+
+    首版教训（2026-12-22 实跑 1586→1155，等于没筛）：指令写“宁保守保留”模型就真保守。
+    改成给每批**硬预算**（per_batch），超了再跑一轮，最多 max_rounds 轮。
+    """
+    if len(cands) <= target:
+        return cands
+    llm_json = llm_json or (lambda p, m: chat_json(p, max_tokens=m))
+    prot_codes = {c["code"] for c in cands if "事件主体" in c.get("boards", [])}
+    theses = _event_narrative(event)
+    kept = cands
+    rnd = 0
+    while len(kept) > target and rnd < max_rounds:
+        rnd += 1
+        n_batches = (len(kept) + batch - 1) // batch
+        per_batch = max(3, -(-target // n_batches))
+        new_kept: List[dict] = []
+        for i in range(0, len(kept), batch):
+            chunk = kept[i:i + batch]
+            lines = [f"- {c['code']} {c['name']}｜板块:{'/'.join(c['boards'])}" for c in chunk]
+            prompt = f"""事件：{event['event_summary']}（{event.get('direction', '')}）{theses}
+
+候选股票（真实板块成分，第 {rnd} 轮粗筛，本批 {len(chunk)} 只）：
+{chr(10).join(lines)}
+
+粗筛：剔除与事件**业务上没有对应关系**的候选。本批**最多保留 {per_batch} 只**
+与事件传导路径最直接的（纯板块蹭边、主营无关的一律剔除；宁可少不可滥）。
+
+只输出 JSON：{{"keep":["代码",...]}}（本批要保留的代码，最多 {per_batch} 个）"""
+            try:
+                out = llm_json(prompt, 1500)
+            except EventLLMError as e:
+                warn(f"粗筛 r{rnd} 批失败（整批保留）: {e}")
+                new_kept.extend(chunk)
+                continue
+            keep = {x for x in (out.get("keep") or []) if isinstance(x, str)}
+            new_kept.extend(c for c in chunk
+                            if c["code"] in keep or c["code"] in prot_codes)
+        if new_kept:
+            kept = new_kept
+        else:
+            warn("粗筛一轮后为空（fail-safe 保留上一轮）")
+            break
+    warn(f"粗筛 {len(cands)} → {len(kept)}（{rnd} 轮，目标 ≤{target}）")
+    return kept
+
+
+# ---------- 主营接地（THS，带持久缓存） ----------
+def _biz_cache_load() -> dict:
+    try:
+        return json.load(open(BIZ_CACHE, encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _biz_cache_save(cache: dict):
+    os.makedirs(os.path.dirname(BIZ_CACHE), exist_ok=True)
+    tmp = BIZ_CACHE + ".tmp"
+    json.dump(cache, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
+    os.replace(tmp, BIZ_CACHE)
+
+
+def fetch_main_business(code: str, name: str = "") -> Optional[str]:
+    import akshare as ak
+
+    df = call_with_timeout(ak.stock_zyjs_ths, kwargs={"symbol": code}, seconds=30)
+    if df is None or len(df) == 0:
+        return None
+    row = df.iloc[0]
+    return (str(row.get("主营业务", "") or "").strip()
+            or str(row.get("产品类型", "") or "").strip()
+            or None)
+
+
+def ground(cands: List[dict], ttl_days: int = BIZ_TTL_DAYS,
+           warn: Callable[[str], None] = print) -> Tuple[List[dict], int]:
+    """给候选补同花顺真实主营（30 天持久缓存）。取不到 → 用旧缓存或空串，不编造。"""
+    cache = _biz_cache_load()
+    now = time.time()
+    misses = 0
+    fetched = 0
+    max_fetch = 200  # 粗筛失效的保险丝：单轮最多 200 次 HTTP，其余留空（打分会保守处理）
+    for c in cands:
+        if fetched >= max_fetch:
+            c["main_business"] = (cache.get(c["code"], {}) or {}).get("business") or ""
+            continue
+        ent = cache.get(c["code"])
+        if ent and now - ent.get("epoch", 0) < ttl_days * 86400:
+            c["main_business"] = ent.get("business") or ""
+            continue
+        if fetched >= max_fetch:
+            continue
+        fetched += 1
+        try:
+            biz = fetch_main_business(c["code"])
+        except Exception as e:
+            warn(f"主营 {c['code']} 失败 {type(e).__name__}")
+            biz = None
+        misses += 1
+        if biz:
+            cache[c["code"]] = {"business": biz[:200], "epoch": now,
+                                "name": c.get("name", "")}
+            c["main_business"] = biz[:200]
+        elif ent:  # 拉失败但有旧缓存：宁旧勿无，不刷新时间戳
+            c["main_business"] = ent.get("business") or ""
+        else:
+            c["main_business"] = ""
+    if misses:
+        _biz_cache_save(cache)
+    return cands, misses
+
+
+# ---------- 提名兜底（L3，spike 验证 45/45 接地成功） ----------
+def nominate(event: dict, ths_themes: Optional[List[str]] = None) -> List[dict]:
+    prompt = f"""事件：{event['event_summary']}（{event.get('direction', '')}，
+关键词：{event.get('sector_keywords')}）
+{_event_narrative(event)}
+
+请提名 15 只**沪深两市**与该事件关联最直接的正股（A股 6 位代码）。硬要求：
+- 代码必须真实存在；不确定就不写，宁少不编
+- 优先主营直接对应的公司，其次关键供应商，最后同板块跟风股
+- 每只写出预期受益/受损的业务环节（expected_business，用业务词不用概念名）
+
+只输出 JSON：
+{{"nominations":[{{"code":"600519","name":"贵州茅台","expected_business":"业务环节"}}]}}"""
+    out = chat_json(prompt, max_tokens=1600)
+    noms = []
+    for n in (out.get("nominations") or []):
+        code = str(n.get("code", "")).strip().zfill(6)
+        if code:
+            noms.append({"code": code, "name": str(n.get("name", "")).strip(),
+                         "expected_business": str(n.get("expected_business", "")).strip(),
+                         "boards": ["LLM提名"], "on_hotlist": False})
+    return noms
+
+
+def ground_nominees(noms: List[dict],
+                    warn: Callable[[str], None] = print) -> List[dict]:
+    """提名路径的接地=存在性校验：取不到主营的直接剔除（防编造代码）。"""
+    grounded = []
+    for n in noms:
+        biz = None
+        try:
+            biz = fetch_main_business(n["code"])
+        except Exception:
+            pass
+        if not biz:
+            warn(f"剔除（取不到主营，代码可疑）: {n['code']} {n.get('name')}")
+            continue
+        n["main_business"] = biz[:200]
+        grounded.append(n)
+    warn(f"提名接地 {len(grounded)}/{len(noms)} 通过")
+    return grounded
+
+
+# ---------- 打分 ----------
+def _event_narrative(event: dict) -> str:
+    parts = []
+    if event.get("why_beneficiary"):
+        parts.append(f"受益叙事：{event['why_beneficiary']}")
+    if event.get("why_victim"):
+        parts.append(f"受损叙事：{event['why_victim']}")
+    if event.get("why"):
+        parts.append(f"裁决理由：{event['why']}")
+    return "；".join(parts)
+
+
+SCORE_PROMPT = """事件：{event_summary}（{direction}，{category}，priced_tier={priced_tier}）
+{narrative}
+
+候选公司（**真实主营简介**是唯一可用事实，不要凭印象补充公司业务）：
+{cand_lines}
+
+对每只打事件关联分（0-100）。判据只能是「真实主营 与 事件」的对应关系：
+- 85-100 主营就是事件涉及的产品/服务本身（且对该司是利好方向）
+- 60-84  主营是事件关键供应商/渠道，能从主营文本指出具体环节
+- 30-59  主营沾边但非主要收入来源
+- 0-29   主营与事件无关（哪怕市场把它归进相关题材）
+
+标注「事件主体」的公司是新闻点名的当事人，天然核心关联，但方向仍要单独判。
+{direction_note}
+硬要求：logic 必须引用主营原文里的词；引用不出来，分数不得高于 29。
+不用涨跌幅/估值/技术指标（本阶段它们不是判据）。
+
+只输出 JSON：
+{{"picks":[{{"code":"600519","score":72,"direction":"利好|利空|中性",
+"link_type":"核心受益|直接受益|细分沾边|概念蹭边|直接受损",
+"logic":"引用主营原文的传导路径"}}]}}
+全部候选都要评，按 score 降序。"""
+
+
+def score(event: dict, cands: List[dict], top: int = 5,
+          pool_cap: int = 60, warn: Callable[[str], None] = print) -> List[dict]:
+    if len(cands) > pool_cap:
+        warn(f"打分池 {len(cands)} > {pool_cap}（粗筛没收敛？）按池序截断")
+    lines = []
+    for c in cands[:pool_cap]:
+        seg = f"- {c['code']} {c['name']}"
+        if "事件主体" in c.get("boards", []):
+            seg += "｜**事件主体**"
+        seg += f"｜板块:{'/'.join(c['boards'])}"
+        if c.get("main_business"):
+            seg += f"｜主营:{c['main_business'][:120]}"
+        elif c.get("expected_business"):
+            seg += f"｜预期环节:{c['expected_business']}"
+        else:
+            seg += "｜主营:（未取到，只按名称与板块保守判断，分数上限 59）"
+        lines.append(seg)
+
+    if event.get("direction") == "多空分化":
+        direction_note = ("本事件多空分化：必须逐司判 direction——"
+                          "「" + event.get("why_beneficiary", "受益叙事") + "」一侧判利好，"
+                          "「" + event.get("why_victim", "受损叙事") + "」一侧判利空。")
+    else:
+        direction_note = ("必须判 direction：事件对这家公司收入/利润是利好还是利空？"
+                          "竞争受损、份额被抢、替代逻辑被破坏都是利空，即使高度相关——"
+                          "「A 厂商拿到巨额订单」对 A 的竞争对手是利空，不得记作受益。")
+
+    out = chat_json(SCORE_PROMPT.format(
+        event_summary=event["event_summary"], direction=event.get("direction", ""),
+        category=event.get("category", ""), priced_tier=event.get("priced_tier", ""),
+        narrative=_event_narrative(event), cand_lines="\n".join(lines),
+        direction_note=direction_note), max_tokens=4000)
+
+    picks_raw = out.get("picks")
+    if not isinstance(picks_raw, list) or not picks_raw:
+        raise EventLLMError("打分回包缺 picks（疑似截断或格式漂移，raw 见附件）",
+                            raw=json.dumps(out, ensure_ascii=False)[:1200])
+    by_code = {c["code"]: c for c in cands}
+    picks, seen = [], set()
+    for p in (out.get("picks") or []):
+        code = str(p.get("code", "")).strip().zfill(6)
+        if code not in by_code:
+            continue  # 编造代码剔除（spike 实测触发过，保留此防线）
+        if code in seen:
+            continue  # LLM 回包重复（2026-12-22 实跑：炬光科技出现两次）
+        seen.add(code)
+        merged = dict(by_code[code])
+        merged.update({"score": int(p.get("score", 0) or 0),
+                       "direction": p.get("direction", "中性"),
+                       "link_type": p.get("link_type", ""),
+                       "logic": p.get("logic", "")})
+        if "事件主体" in merged["boards"]:
+            merged["event_role"] = "事件主体"
+        picks.append(merged)
+    return sort_picks(picks)[:top]
+
+
+def sort_picks(picks: List[dict]) -> List[dict]:
+    """受益在前、受损在后，各自按分降序（利空股值得被关注，但不占受益位）。"""
+    return sorted(picks, key=lambda x: (x.get("direction") == "利空", -x.get("score", 0)))
+
+
+# ---------- 总编排 ----------
+def screen(event: dict, top: int = 5, min_cands: int = 8,
+           warn: Callable[[str], None] = print) -> dict:
+    """对单个事件跑完段2。返回 {source, boards, picks, prots_missing}。"""
+    prots = locate_protagonists(event.get("protagonists") or [], warn)
+
+    l1 = load_concept_map(warn=warn)
+    src_label, boards, cands = "无", [], []
+    if l1:
+        menu, boards_map = l1
+        boards = pick_boards(event, menu, warn)
+        cands = candidates_from_map(boards, boards_map) if boards else []
+        src_label = "TDX快照"
+    if not cands:
+        sina = _sina_fallback(warn)
+        if sina:
+            names, label_map = sina
+            boards = pick_boards(event, names, warn)
+            cands = candidates_from_sina(boards, label_map) if boards else []
+            src_label = "新浪"
+
+    if len(cands) < min_cands:
+        warn(f"板块路径候选 {len(cands)} 只 < {min_cands} → L3 提名兜底")
+        noms = nominate(event)
+        cands = ground_nominees(noms, warn)
+        boards, src_label = [], "LLM提名+主营接地"
+
+    # 事件主体并池（去重：板块池已有的保留事件主体标签）
+    by_code = {p["code"]: p for p in prots}
+    for c in cands:
+        by_code.setdefault(c["code"], c)
+    cands = list(by_code.values())
+
+    cands = coarse_filter(event, cands, warn=warn)
+    cands, misses = ground(cands, warn=warn)
+    if misses > 15:
+        warn(f"主营补拉 {misses} 次（THS 逐只 HTTP，正常范围）")
+
+    picks = score(event, cands, top=top, warn=warn)
+    if not picks and cands:
+        raise EventLLMError("事件候选非空但打分结果为空")
+    picks_by_code = {p["code"] for p in picks}
+    prots_missing = [p for p in prots if p["code"] not in picks_by_code]
+    return {"source": src_label, "boards": boards, "picks": picks,
+            "prots_missing": prots_missing, "n_cands": len(cands)}

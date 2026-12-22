@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Phase 0 原型：新闻事件 → 关联度最高的 A股标的（一次性验证脚本，不入主流程）。
+"""已归档（2026-12-22）：本脚本为 Phase 0 一次性验证原型，逻辑已工程化进
+src/event/ 包 + scripts/run_event_screen.py（带单测与粗筛收敛），新工作勿改这里。
+
+Phase 0 原型：新闻事件 → 关联度最高的 A股标的（一次性验证脚本，不入主流程）。
 
 目的（计划 docs/event-driven-plan.md Phase 0）：用真实数据回答一个问题——
 「突发事件 + 概念板块真实菜单 + LLM 打分」这套组合，Top5 的相关性够不够 60%？

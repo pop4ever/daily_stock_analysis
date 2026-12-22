@@ -1,0 +1,157 @@
+# -*- coding: utf-8 -*-
+"""src/event 的单元测试（无网络：LLM/akshare/隧道全部注入或隔离）。"""
+from __future__ import annotations
+
+from src.event.discovery import merge_news_items, norm_title, parse_ts
+from src.event.llm import extract_json
+from src.event.mapping import (
+    candidates_from_map,
+    classify_board_code,
+    coarse_filter,
+    sort_picks,
+)
+
+
+# ---------- discovery ----------
+def test_norm_title_strips_punct_and_prefix():
+    assert norm_title("【23家企业获认证】财联社12月22日电") == "23家企业获认证财联社12月22日电"[:30]
+    assert norm_title("  A股 大涨！ ") == "A股大涨"
+    assert norm_title("") == ""
+    assert norm_title(None) == ""
+
+
+def test_parse_ts_formats():
+    assert parse_ts("2026-12-22 16:02:31") is not None
+    assert parse_ts("2026-12-22 16:02") is not None
+    assert parse_ts("16:02:31") is None  # 只有时刻（无日期）应判不可解析
+    assert parse_ts("") is None
+    assert parse_ts("garbage") is None
+
+
+def test_merge_news_items_dedups_across_sources():
+    items = [
+        {"title": "工信部发布X政策", "content": "abc", "time": "t", "sources": ["财联社"]},
+        {"title": "【工信部发布X政策】！", "content": "def", "time": "t", "sources": ["东财"]},
+        {"title": "工信部发布X政策？", "content": "def2", "time": "t", "sources": ["富途"]},
+        {"title": "完全另一条", "content": "x", "time": "t", "sources": ["同花顺"]},
+    ]
+    merged = merge_news_items(items)
+    assert len(merged) == 2
+    by_title = {m["title"]: m for m in merged}
+    # 同键不同源 → 并入第一条的 sources
+    assert by_title["工信部发布X政策"]["sources"] == ["财联社", "东财", "富途"]
+    assert by_title["完全另一条"]["sources"] == ["同花顺"]
+
+
+# ---------- llm.extract_json ----------
+def test_extract_json_variants():
+    assert extract_json('{"a":1}') == {"a": 1}
+    assert extract_json('```json\n{"a":1}\n```') == {"a": 1}
+    assert extract_json('结果如下：\n{"a":1}\n以上') == {"a": 1}
+    # 括号在字符串里也要配平（spike 踩过的边界）
+    assert extract_json('{"a":"x}{y","b":[1,2]}尾字') == {"a": "x}{y", "b": [1, 2]}
+    # 首字符不是括号（前缀是文字）也要能找到
+    assert extract_json('好的 {"k":"v"}') == {"k": "v"}
+    assert extract_json("我拒绝输出 JSON") is None
+    assert extract_json("") is None
+
+
+# ---------- mapping ----------
+def test_classify_board_code():
+    assert classify_board_code("880522.SH") == "concept"
+    assert classify_board_code("880952.SH") == "concept"
+    assert classify_board_code("881319.SH") == "industry"
+    assert classify_board_code("880207.SH") == "region"
+    assert classify_board_code("880081.SH") == "special"
+    assert classify_board_code("bad") == "other"
+
+
+def test_candidates_from_map_union_and_dedup():
+    boards_map = {
+        "低空经济": {"code": "880522.SH", "kind": "concept", "stocks": [
+            {"code": "000030.SZ", "name": "富奥股份"},
+            {"code": "000063.SZ", "name": "中兴通讯"},
+        ]},
+        "特高压": {"code": "880454.SH", "kind": "concept", "stocks": [
+            {"code": "000063.SZ", "name": "中兴通讯"},  # 跨板块重复
+        ]},
+    }
+    cands = candidates_from_map(["低空经济", "特高压"], boards_map)
+    assert {c["code"] for c in cands} == {"000030", "000063"}
+    zte = next(c for c in cands if c["code"] == "000063")
+    assert zte["boards"] == ["低空经济", "特高压"]
+
+
+def test_coarse_filter_batches_and_protagonist_exempt():
+    cands = [{"code": f"{600000 + i:06d}", "name": f"股{i}", "boards": ["X概念"]}
+             for i in range(250)]
+    prot = {"code": "300265", "name": "通光线缆", "boards": ["事件主体"]}
+    cands.append(prot)
+    calls = []
+
+    def fake_llm(prompt, max_tokens):
+        calls.append(prompt)
+        import re
+        codes = re.findall(r"- (\d{6}) ", prompt)
+        return {"keep": codes[:1]}  # 每批只保留第一只
+
+    kept = coarse_filter({"event_summary": "e", "direction": "利好"}, cands,
+                         batch=120, target=60, llm_json=fake_llm)
+    assert len(calls) == 3  # 251 只 / 120 = 3 批
+    assert len(kept) == 4   # 3 批各留 1 + 事件主体豁免
+    assert any(c["code"] == "300265" for c in kept)
+
+
+def test_coarse_filter_multi_round_convergence():
+    # 460 只、target=8：第 1 轮 4 批×每批预算2=8 只，收敛即停
+    cands = [{"code": f"{600000 + i:06d}", "name": f"股{i}", "boards": ["X"]}
+             for i in range(460)]
+    rounds = []
+
+    def fake_llm(prompt, max_tokens):
+        import re
+        codes = re.findall(r"- (\d{6}) ", prompt)
+        rounds.append(len(codes))
+        return {"keep": codes[:2]}
+    kept = coarse_filter({"event_summary": "e"}, cands, batch=120, target=8,
+                         llm_json=fake_llm)
+    assert len(rounds) == 4 and len(kept) == 8
+
+
+from src.event.llm import repair_truncated  # noqa: E402
+
+
+def test_repair_truncated_json():
+    # 打分回包在 picks 中途被截断：补闭合后应可解析
+    cut = '{"picks":[{"code":"000030","score":88,"direction":"利好"},{"code":"000063","score":8'
+    fixed = repair_truncated(cut)
+    import json
+    d = json.loads(fixed)
+    assert d["picks"][0]["code"] == "000030"
+    assert d["picks"][1]["score"] == 8
+    # 截断在字符串中间 → 补引号
+    assert json.loads(repair_truncated('{"a":"ab')) == {"a": "ab"}
+
+
+def test_coarse_filter_small_pool_passthrough():
+    cands = [{"code": "000001", "name": "a", "boards": ["X"]}]
+    assert coarse_filter({"event_summary": "e"}, cands, llm_json=lambda p, m: {}) == cands
+
+
+def test_sort_picks_victims_last():
+    picks = [
+        {"code": "A", "score": 60, "direction": "利空"},
+        {"code": "B", "score": 90, "direction": "利好"},
+        {"code": "C", "score": 95, "direction": "利空"},
+        {"code": "D", "score": 70, "direction": "中性"},
+    ]
+    order = [p["code"] for p in sort_picks(picks)]
+    assert order[0] == "B"      # 受益侧最高分
+    assert order[1] == "D"
+    assert set(order[2:]) == {"A", "C"}  # 受损侧垫底，按分排
+
+
+def test_sort_picks_dedup_is_caller_duty():
+    # 去重发生在 score()（按码见一次留一次），sort_picks 本身不去重——这里只钉语义
+    picks = [{"code": "A", "score": 1, "direction": "利好"}]
+    assert len(sort_picks(picks)) == 1

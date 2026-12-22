@@ -53,6 +53,8 @@ def tunnel_open() -> bool:
     _log("开隧道…")
     r = subprocess.run(
         ["ssh", "-M", "-S", CTL, "-f", "-N",
+         "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=8",
+         "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
          f"-L{LOCAL_PORT}:127.0.0.1:17709", SSH_HOST],
         capture_output=True, text=True, timeout=30)
     if r.returncode != 0:
