@@ -442,8 +442,76 @@ SCORE_PROMPT = """事件：{event_summary}（{direction}，{category}，priced_t
 "picks":[{{"code":"600519","score":72,"direction":"利好|利空|中性",
 "link_type":"核心受益|直接受益|细分沾边|概念蹭边|直接受损",
 "logic":"引用主营原文的传导路径（≤40字）",
-"rank_note":"凭什么都比下一只高（≤24字，说差异点，别重复 logic）"}}]}}
+"rank_note":"凭什么都比下一只高（≤24字，说差异点，别重复 logic）",
+"anchor":"从该行主营文本里**逐字摘录**的证据词（2-8字，必须是原文连续片段；"
+"摘不出来就留空字符串，不许改写、不许用板块名代替）"}}]}}
 按 score 降序。"""
+
+
+# ── 证据验真与主营核心度（代码算，不信任模型的自我声明）──
+# 2026-12-22 实测：同一个打分 prompt 重复打 3 次，同一只股票分数极差中位数 7 分、
+# 最坏 22 分，第 4 名能跳到第 10 名甚至落榜——所以 ①分数必须多次采样 ②"引用了
+# 主营原文"这种话必须由代码逐字核验，不能听模型说。
+def verify_anchor(anchor: str, mainbiz: str) -> dict:
+    """逐字核验模型摘录的证据词，并给出它在主营文本里的位置分档。
+
+    主营简介惯例是按收入贡献排序，所以"命中位置越靠前"≈"该业务越核心"。
+    这是近似不是铁证，卡片口径里写清楚。
+    """
+    a = str(anchor or "").strip()
+    mb = str(mainbiz or "")
+    if not a or a not in mb:
+        return {"verified": False, "anchor": a, "pos": None, "core_score": 0.0}
+    idx = mb.index(a)
+    rel = idx / max(1, len(mb))
+    if rel <= 0.15:
+        core, tier = 1.0, "主营首位"
+    elif rel <= 0.45:
+        core, tier = 0.65, "主营中段"
+    else:
+        core, tier = 0.3, "主营尾部"
+    return {"verified": True, "anchor": a, "pos": idx,
+            "core_score": core, "core_tier": tier}
+
+
+def median_of(values):
+    """3 次采样的中位数（丢极值取中间，比均值抗单次跑偏）。"""
+    vs = sorted(float(v) for v in values if v is not None)
+    if not vs:
+        return 0.0
+    n = len(vs)
+    return float(vs[n // 2]) if n % 2 else (vs[n // 2 - 1] + vs[n // 2]) / 2.0
+
+
+# 合成分权重（写死并进卡片口径，改权重要同步改测试与文档）
+WEIGHTS = {"evidence": 20, "core": 20, "benefit": 30, "directness": 20}
+UNSTABLE_SPREAD = 10   # 3 次采样极差超过它就标「位次不稳」
+
+
+def composite_pick(pick: dict) -> dict:
+    """把四段可核对的分合成一个数，并返回逐段构成（卡片要展示，不留黑箱）。"""
+    ev = pick.get("anchor_verified") or {}
+    n_boards = len(pick.get("boards", []) or [])
+    named = pick.get("event_role") == "事件主体"
+    benefit = float(pick.get("benefit_median", 0.0) or 0.0)   # 0-100，模型 3 次中位
+
+    s_evidence = WEIGHTS["evidence"] if ev.get("verified") else 0.0
+    s_core = round(WEIGHTS["core"] * float(ev.get("core_score", 0.0) or 0.0), 1)
+    s_benefit = round(WEIGHTS["benefit"] * max(0.0, min(100.0, benefit)) / 100.0, 1)
+    s_direct = (WEIGHTS["directness"] * 0.6 if named else 0.0) + min(8.0, n_boards * 4.0)
+    total = round(s_evidence + s_core + s_benefit + s_direct, 1)
+    spread = pick.get("benefit_spread", 0) or 0
+    n_runs = pick.get("n_runs") or pick.get("n_samples") or 1
+    # 只出现在部分采样里 = 榜单进出型不稳（实测 ST洲际 3 次里只出现 1 次，
+    # 极差 0 却最不可信，所以不能只看极差）
+    unstable = bool(spread > UNSTABLE_SPREAD or (pick.get("n_samples") or 0) < n_runs)
+    return {
+        "total": total,
+        "parts": {"证据": s_evidence, "主营核心度": s_core,
+                  "环节受益": s_benefit, "直接性": round(s_direct, 1)},
+        "unstable": unstable,
+        "no_evidence": not ev.get("verified"),
+    }
 
 
 def score(event: dict, cands: List[dict], top: int = 5,
@@ -480,41 +548,82 @@ def score(event: dict, cands: List[dict], top: int = 5,
         direction_note=direction_note)
     # 失败重试一次（2026-12-22 runner 实跑：60 候选全量评曾把回包顶爆；
     # 改 Top20+compact 后仍保留一次重试，截断/格式漂移有随机性）
-    out = None
-    for attempt in (1, 2):
+    # 同一 prompt 打 3 次（实测单次回包位次不稳），逐只取中位数并记下原始 3 次
+    SAMPLES = 3
+    runs, why_list = [], []
+    for attempt in range(1, SAMPLES + 1):
         try:
             out = chat_json(prompt, max_tokens=4000)
             if isinstance(out.get("picks"), list) and out["picks"]:
-                break
-            raise EventLLMError(
-                "打分回包缺 picks（疑似截断或格式漂移）",
-                raw=json.dumps(out, ensure_ascii=False)[:1200])
-        except EventLLMError:
-            if attempt == 2:
-                raise
-            warn("打分第 1 次回包异常，重试一次")
-            time.sleep(2)
-    picks_raw = out.get("picks")
+                runs.append(out)
+                why_list.append(str(out.get("why_these_stocks", "") or ""))
+            else:
+                warn(f"打分第 {attempt} 次回包缺 picks，忽略这一次")
+        except Exception as e:  # noqa: BLE001 - 单次失败不废整轮
+            warn(f"打分第 {attempt} 次失败 {type(e).__name__}: {str(e)[:80]}")
+        if attempt < SAMPLES:
+            time.sleep(1)
+    if not runs:
+        raise EventLLMError("打分 3 次均无有效回包")
+    warn(f"打分采样 {len(runs)}/{SAMPLES} 次，逐只取中位数")
+    out = runs[0]
     by_code = {c["code"]: c for c in cands}
-    picks, seen = [], set()
-    for p in (out.get("picks") or []):
-        code = str(p.get("code", "")).strip().zfill(6)
-        if code not in by_code:
-            continue  # 编造代码剔除（spike 实测触发过，保留此防线）
-        if code in seen:
-            continue  # LLM 回包重复（2026-12-22 实跑：炬光科技出现两次）
-        seen.add(code)
+    # 跨采样归并：同一只股票的分数/证据按出现过的采样聚合
+    per_code: dict = {}
+    for r in runs:
+        for p in (r.get("picks") or []):
+            code = str(p.get("code", "")).strip().zfill(6)
+            if code not in by_code:
+                continue  # 编造代码剔除（spike 实测触发过，保留此防线）
+            slot = per_code.setdefault(code, {"scores": [], "anchors": [], "meta": None})
+            try:
+                slot["scores"].append(int(p.get("score", 0) or 0))
+            except Exception:
+                pass
+            slot["anchors"].append(str(p.get("anchor", "") or ""))
+            if slot["meta"] is None:
+                slot["meta"] = {"direction": p.get("direction", "中性"),
+                                "link_type": p.get("link_type", ""),
+                                "logic": p.get("logic", ""),
+                                "rank_note": str(p.get("rank_note", "") or "")[:80]}
+
+    picks = []
+    for code, slot in per_code.items():
         merged = dict(by_code[code])
-        merged.update({"score": int(p.get("score", 0) or 0),
-                       "direction": p.get("direction", "中性"),
-                       "link_type": p.get("link_type", ""),
-                       "logic": p.get("logic", ""),
-                       "rank_note": str(p.get("rank_note", "") or "")[:80]})
+        scores = slot["scores"] or [0]
+        merged.update(slot["meta"])
+        merged["benefit_raw"] = scores
+        merged["benefit_median"] = median_of(scores)
+        merged["benefit_spread"] = (max(scores) - min(scores)) if len(scores) > 1 else 0
+        merged["n_samples"] = len(scores)
+        merged["n_runs"] = len(runs)
+        # 证据词：任一样本摘出的词经代码验真通过即可（取验真结果最好的一次）
+        mainbiz = str(merged.get("mainbiz", "") or merged.get("main_business", "") or "")
+        cand_ev = [verify_anchor(a, mainbiz) for a in slot["anchors"] if a]
+        verified = [e for e in cand_ev if e["verified"]]
+        merged["anchor_verified"] = (max(verified, key=lambda e: e["core_score"])
+                                     if verified else (cand_ev[0] if cand_ev else
+                                                       {"verified": False, "core_score": 0.0}))
+        merged["anchor_verified"]["mainbiz_len"] = len(mainbiz)
         if "事件主体" in merged["boards"]:
             merged["event_role"] = "事件主体"
+        merged["comp"] = composite_pick(merged)
         picks.append(merged)
-    why = str(out.get("why_these_stocks", "") or "")[:600]
-    return sort_picks(picks)[:top], why
+
+    # 排序：受损不占受益位（沿用 sort_picks 语义）→ 有证据优先 → 合成分降序
+    # → 分相同再看稳定性（3 次采样极差小者优先）
+    picks.sort(key=lambda p: (0 if p.get("direction") == "利空" else 1,
+                              0 if p["comp"]["no_evidence"] else 1,
+                              p["comp"]["total"],
+                              -(p.get("benefit_spread", 0) or 0)), reverse=True)
+    why = next((w for w in why_list if w.strip()), "")[:600]
+    top = picks[:top]
+    warn("Top%d 合成排序: %s" % (
+        top and len(top) or 0,
+        " ".join(f"{p['code']}:{p['comp']['total']}"
+                 f"({'出现' + str(p['n_samples']) + '/' + str(p['n_runs']) + '次'})"
+                 for p in top)))
+    return top, why
 
 
 def sort_picks(picks: List[dict]) -> List[dict]:
@@ -523,6 +632,55 @@ def sort_picks(picks: List[dict]) -> List[dict]:
 
 
 # ---------- 总编排 ----------
+# ── 环节定位与失效条件（借 WorkBuddy stock-partner-team 产业策略师的框架）──
+# 只对最终 Top-N 做一次小调用：候选少、输入短，不撑爆打分那次大包。
+DEEPDIVE_PROMPT = """事件：{event_summary}（{direction}，{category}）
+{money_hint}
+最终入选的公司（主营与已验真的证据词都由代码给出，不要另编事实）：
+{pick_lines}
+
+按"先定环节、再定个股"的顺序判断，只输出 JSON：
+{{"money_flow":"本轮事件的钱/订单最先流到链条哪个环节（≤50字，说清为什么是这个环节
+而不是别的环节）",
+"picks":[{{"code":"600519",
+"chain":"上游材料设备|上游零部件|中游制造|下游应用|其他",
+"chain_why":"它凭什么卡在这个环节（≤20字，引用主营里的词）",
+"stage_role":"吃矿|吃铲子|都不吃|说不准"}}],
+"falsify":["会让这套判断失效的条件，3 条，每条带可核对的阈值或可观察事件
+（≤34字，写"什么会让我们错"，别写正确的废话）"]}}"""
+
+
+def deep_dive(event: dict, picks: List[dict], warn: Callable[[str], None] = print) -> dict:
+    """环节定位 + 矿/铲子 + 失效条件。失败返回空 dict——不得带崩主流程。"""
+    if not picks:
+        return {}
+    lines = []
+    for p in picks:
+        ev = p.get("anchor_verified") or {}
+        anchor = ev.get("anchor", "") if ev.get("verified") else "（无验真证据）"
+        lines.append(f"- {p['code']} {p.get('name','')}｜主营:{str(p.get('main_business',''))[:90]}"
+                     f"｜验真证据:{anchor}｜命中板块:{'/'.join(p.get('boards', [])[:4])}")
+    try:
+        out = chat_json(DEEPDIVE_PROMPT.format(
+            event_summary=event.get("event_summary", ""),
+            direction=event.get("direction", ""), category=event.get("category", ""),
+            money_hint=(f"上一轮结论：{event['_prev_flow']}" if event.get("_prev_flow") else ""),
+            pick_lines="\n".join(lines)), max_tokens=1200)
+    except Exception as e:  # noqa: BLE001
+        warn(f"环节定位失败 {type(e).__name__}: {str(e)[:70]}（跳过该节）")
+        return {}
+    by_code = {str(p.get("code", "")).zfill(6): p for p in (out.get("picks") or [])}
+    tags = {}
+    for p in picks:
+        d = by_code.get(str(p["code"]).zfill(6)) or {}
+        tags[str(p["code"])] = {"chain": str(d.get("chain", "") or "")[:20],
+                                "chain_why": str(d.get("chain_why", "") or "")[:60],
+                                "stage_role": str(d.get("stage_role", "") or "")[:10]}
+    falsify = [str(x)[:80] for x in (out.get("falsify") or []) if str(x).strip()][:3]
+    return {"money_flow": str(out.get("money_flow", "") or "")[:200],
+            "tags": tags, "falsify": falsify}
+
+
 def screen(event: dict, top: int = 5, min_cands: int = 8,
            warn: Callable[[str], None] = print) -> dict:
     """对单个事件跑完段2。返回 {source, boards, picks, prots_missing}。"""
@@ -567,4 +725,5 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
     prots_missing = [p for p in prots if p["code"] not in picks_by_code]
     return {"source": src_label, "boards": boards, "picks": picks,
             "prots_missing": prots_missing, "n_cands": len(cands),
-            "why_these_stocks": why_these}
+            "why_these_stocks": why_these,
+            "deep_dive": deep_dive(event, picks, warn=warn)}

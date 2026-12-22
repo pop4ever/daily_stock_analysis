@@ -177,7 +177,15 @@ def _fake_ctx():
                        {"code": "002938", "name": "鹏鼎控股", "score": 95,
                         "direction": "利好", "link_type": "核心受益",
                         "logic": "主营含'IC封装基板'", "boards": ["PCB概念"],
-                        "event_role": "事件主体"},
+                        "event_role": "事件主体",
+                        "comp": {"total": 78.0, "parts": {"证据": 20, "主营核心度": 13,
+                                                          "环节受益": 22, "直接性": 16},
+                                 "unstable": True, "no_evidence": False},
+                        "anchor_verified": {"verified": True, "anchor": "IC封装基板",
+                                            "core_tier": "主营首位"},
+                        "benefit_raw": [85, 72, 74], "benefit_median": 74.0,
+                        "benefit_spread": 13, "n_samples": 3, "n_runs": 3,
+                        "rank_note": "基板收入占比最高"},
                        {"code": "002916", "name": "深南电路", "score": 90,
                         "direction": "利好", "link_type": "核心受益",
                         "logic": "主营含'封装基板'", "boards": ["PCB概念"]},
@@ -199,7 +207,17 @@ def test_event_context_markdown_structure():
     assert "**事件**：揖斐电产能售罄" in md            # 规范化摘要进分析节
     assert "🎯事件主体" in md
     assert "鹏鼎控股（002938）" in md
-    assert "关联 95" in md
+    assert "关联 **78**" in md                       # 显示合成分，不是模型单次分
+    assert "构成：证据 20 + 主营核心度 13 + 环节受益 22 + 直接性 16" in md
+    assert '证据："IC封装基板" 逐字命中主营首位' in md
+    assert "受益分中位 74.0（3 次 85/72/74，极差 13，⚠️位次不稳）" in md
+    # 只在部分采样里出现的股票必须显式标覆盖率（榜单进出比极差更危险）
+    ctx2 = _fake_ctx()
+    ctx2["screen"]["picks"][0].update({"n_samples": 1, "n_runs": 3,
+                                       "benefit_raw": [85], "benefit_spread": 0})
+    md2 = event_context_markdown(ctx2)
+    assert "1/3 次采样出现" in md2 and "⚠️位次不稳" in md2
+    assert "## 📐 分数口径" in md and "未纳入" in md   # 口径与数据边界必须写进卡片
     assert "未进 Top" in md          # prots_missing 警示
     assert "受益逻辑" in md and "受损逻辑" not in md
 
@@ -444,6 +462,91 @@ def test_markdown_includes_why_section_and_rank_note():
     assert "排位：主营直接含 IC 封装基板" in md
 
 
-def test_markdown_omits_why_section_when_absent():
-    md = event_context_markdown(_fake_ctx())   # fake ctx 无 why_these_stocks
-    assert "🧲" not in md and "排位：" not in md   # 缺字段就整节不出现，不留空标题
+def test_markdown_omits_optional_sections_when_absent():
+    """可选节（为什么/失效条件/构成/排位）缺字段就整节不出现，不留空标题。"""
+    ctx = _fake_ctx()
+    ctx["event"]["news_items"] = []                    # 无新闻 → 走降级摘要
+    for p in ctx["screen"]["picks"]:
+        for k in ("comp", "anchor_verified", "benefit_raw", "benefit_median",
+                  "benefit_spread", "n_samples", "rank_note"):
+            p.pop(k, None)
+    md = event_context_markdown(ctx)
+    assert "裁决未回传原文行" in md
+    assert "🧲" not in md and "🚩" not in md
+    assert "构成：" not in md and "排位：" not in md
+    assert "## 📐 分数口径" in md        # 口径解释显示的分，恒定出现
+
+
+# ---------- 打分可复核化（证据验真 / 采样中位 / 合成） ----------
+def test_verify_anchor_verbatim_and_position():
+    from src.event.mapping import verify_anchor
+    mb = "IC封装基板、高端HDI印制电路板的研发、生产和销售"
+    ok = verify_anchor("IC封装基板", mb)          # 开头 → 主营首位
+    assert ok["verified"] and ok["core_tier"] == "主营首位" and ok["core_score"] == 1.0
+    tail = verify_anchor("印制电路板", mb)
+    assert tail["verified"] and tail["core_score"] < ok["core_score"]   # 越靠后越不核心
+    bad = verify_anchor("光模块", mb)          # 板块名/编造词 → 不通过
+    assert bad["verified"] is False and bad["core_score"] == 0.0
+    assert verify_anchor("", mb)["verified"] is False
+
+
+def test_median_of_抗单次跑偏():
+    from src.event.mapping import median_of
+    assert median_of([85, 72, 74]) == 74
+    assert median_of([95, 20, 90]) == 90      # 均值会被 20 拉到 68
+    assert median_of([70]) == 70 and median_of([]) == 0.0
+
+
+def test_composite_no_evidence_zeroes_evidence_parts():
+    from src.event.mapping import composite_pick
+    p = {"anchor_verified": {"verified": False, "core_score": 0.0},
+         "benefit_median": 95.0, "benefit_spread": 0,
+         "boards": ["PCB概念"], "event_role": "事件主体"}
+    c = composite_pick(p)
+    assert c["no_evidence"] and c["parts"]["证据"] == 0 and c["parts"]["主营核心度"] == 0
+    assert c["parts"]["环节受益"] == 28.5
+    assert c["parts"]["直接性"] == 16.0      # 点名 12 + 命中 1 个板块 4
+    assert c["total"] == 44.5        # 模型给 95 也带不动没证据的票
+
+
+def test_deep_dive_failure_returns_empty(monkeypatch):
+    """环节定位失败必须返回空、不得抛出去带崩事件模式。"""
+    from src.event import mapping as M
+    def boom(*a, **k):
+        raise RuntimeError("llm down")
+    monkeypatch.setattr(M, "chat_json", boom)
+    out = M.deep_dive({"event_summary": "e"}, [{"code": "002938", "name": "x",
+                                                "main_business": "y", "boards": []}],
+                      warn=lambda m: None)
+    assert out == {}
+
+
+def test_deep_dive_parses_and_keeps_only_known_codes(monkeypatch):
+    from src.event import mapping as M
+    def fake(prompt, **kw):
+        return {"money_flow": "钱先到载板环节",
+                "picks": [{"code": "002938", "chain": "上游零部件",
+                           "chain_why": "主营含封装基板", "stage_role": "吃铲子"},
+                          {"code": "999999", "chain": "编的", "chain_why": "x",
+                           "stage_role": "吃矿"}],
+                "falsify": ["若基板涨价传导中断则失效", "", "   "]}
+    monkeypatch.setattr(M, "chat_json", fake)
+    out = M.deep_dive({"event_summary": "e"}, [{"code": "002938", "name": "x",
+                                                "main_business": "y", "boards": []}],
+                      warn=lambda m: None)
+    assert out["money_flow"] == "钱先到载板环节"
+    assert set(out["tags"]) == {"002938"}          # 编造代码不进卡
+    assert out["falsify"] == ["若基板涨价传导中断则失效"]
+
+
+def test_markdown_renders_deepdive_sections():
+    ctx = _fake_ctx()
+    ctx["screen"]["deep_dive"] = {
+        "money_flow": "订单先落到具备量产载板产能的环节",
+        "tags": {"002938": {"chain": "上游零部件", "chain_why": "主营含封装基板",
+                            "stage_role": "吃铲子"}},
+        "falsify": ["若英伟达改自研载板则失效", "若基板报价环比转跌则失效"]}
+    md = event_context_markdown(ctx)
+    assert "💰 钱先到哪个环节" in md and "上游零部件·吃铲子" in md
+    assert "## 🚩 什么会让我们错" in md and "英伟达改自研载板" in md
+    assert "卡位：主营含封装基板" in md

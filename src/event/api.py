@@ -154,26 +154,82 @@ def event_context_markdown(ctx: dict) -> str:
                      f"（来源：{scr.get('source', '')}，候选池 {scr.get('n_cands', '?')} 只）")
     lines.append("")
 
-    why = str(scr.get("why_these_stocks", "") or "").strip()
-    if why:
-        lines.append(f"## 🧲 为什么是这 {len(scr.get('picks', []) or [])} 只")
-        lines.append("")
-        lines.append(why)
-        lines.append("")
+    dd = scr.get("deep_dive") or {}
+    tags = dd.get("tags") or {}
+    n_picks = len(scr.get("picks", []) or [])
 
-    lines.append("## 🎯 事件标的（按事件关联度排序；技术面/基本面见下方个股报告）")
+    why = str(scr.get("why_these_stocks", "") or "").strip()
+    if why or dd.get("money_flow"):
+        lines.append(f"## 🧲 为什么是这 {n_picks} 只")
+        lines.append("")
+        if dd.get("money_flow"):
+            lines.append(f"**💰 钱先到哪个环节**：{dd['money_flow']}")
+            lines.append("")
+        if why:
+            lines.append(why)
+            lines.append("")
+
+    lines.append("## 🎯 事件标的（按事件关联分排序；技术面/基本面见下方个股报告）")
     lines.append("")
     for i, p in enumerate(scr.get("picks", []), 1):
+        comp = p.get("comp") or {}
+        parts = comp.get("parts") or {}
         tag = "🎯事件主体 " if p.get("event_role") == "事件主体" else ""
+        tg = tags.get(str(p.get("code", ""))) or {}
+        chain = f"｜{tg['chain']}" if tg.get("chain") else ""
+        role = f"·{tg['stage_role']}" if tg.get("stage_role") else ""
         lines.append(f"{i}. {tag}**{p.get('name', '')}（{p.get('code', '')}）**"
-                     f" 关联 {p.get('score', '?')}｜{p.get('link_type', '')}"
-                     f"｜{p.get('direction', '')}")
+                     f" 关联 **{round(comp.get('total', p.get('score', 0)) or 0)}**"
+                     f"｜{p.get('link_type', '')}｜{p.get('direction', '')}{chain}{role}")
+        if parts:
+            def _num(v):
+                f = float(v)
+                return str(int(f)) if abs(f - int(f)) < 1e-9 else f"{f:g}"
+            lines.append("   - 构成：" + " + ".join(f"{k} {_num(v)}" for k, v in parts.items()))
+        ev = p.get("anchor_verified") or {}
+        raw = "/".join(str(x) for x in (p.get("benefit_raw") or []))
+        ev_txt = (f'证据："{ev.get("anchor")}" 逐字命中{ev.get("core_tier", "主营")}'
+                  if ev.get("verified") else "⚠️ 无主营证据（模型摘录的词未在主营原文中找到）")
+        n_s, n_r = p.get("n_samples"), p.get("n_runs")
+        partial = n_s is not None and n_r and n_s < n_r
+        cover = (f"（{n_s}/{n_r} 次采样出现，本次 " if partial else f"（{n_s} 次 ")
+        smp = (f"受益分中位 {round(float(p.get('benefit_median', 0) or 0), 1)}"
+               f"{cover}{raw}"
+               f"，极差 {p.get('benefit_spread', 0)}"
+               f"{'，⚠️位次不稳' if comp.get('unstable') else ''}）")
+        lines.append(f"   - {ev_txt}｜{smp}")
+        detail = []
         if p.get("logic"):
-            lines.append(f"   - {p['logic']}")
+            detail.append(f"传导：{p['logic']}")
+        cw = str(tg.get("chain_why", "") or "")
+        if cw and cw not in (str(p.get("logic", "")), str(ev.get("anchor", ""))) \
+                and ev.get("anchor", "") not in cw:
+            detail.append(f"卡位：{cw}")
         if p.get("rank_note"):
-            lines.append(f"   - 排位：{p['rank_note']}")
+            detail.append(f"排位：{p['rank_note']}")
+        if detail:
+            lines.append("   - " + "｜".join(detail))
     for p in scr.get("prots_missing", []):
         lines.append(f"⚠️ 事件主体 {p.get('name')}（{p.get('code')}）未进 Top，见个股报告复核")
+
+    if dd.get("falsify"):
+        lines.append("")
+        lines.append("## 🚩 什么会让我们错")
+        lines.append("")
+        for f in dd["falsify"]:
+            lines.append(f"- {f}")
+
+    lines.append("")
+    lines.append("## 📐 分数口径")
+    lines.append("")
+    lines.append("关联分 = 证据 20 + 主营核心度 20 + 环节受益 30 + 直接性 20（满分 90）。")
+    lines.append("前两项由**代码核验**：模型必须逐字摘出主营原文里的证据词，"
+                 "摘不出来该项记 0；主营简介按收入贡献排序，命中位置越靠前算越核心。")
+    lines.append("环节受益是模型判断，已取 **3 次采样中位数**并公示极差——"
+                 "实测单次打分同只股票极差中位 7 分、最坏 22 分，极差 >10 标「位次不稳」。")
+    lines.append("直接性看代码事实：是否被新闻点名、命中几个相关板块。")
+    lines.append("**未纳入**：估值/PE、市值门槛（方案里有，但本地无字段、"
+                 "免费源无该列且东财接口易限流，不塞不稳定数据源）。")
     return "\n".join(lines)
 
 
@@ -189,6 +245,7 @@ def save_event_context(ctx: dict, reports_dir: str) -> str:
         f.write(json.dumps({"event": ctx["event"],
                             "news_items": ctx["event"].get("news_items", []),
                             "why_these_stocks": ctx["screen"].get("why_these_stocks", ""),
+                            "deep_dive": ctx["screen"].get("deep_dive", {}),
                             "boards": ctx["screen"].get("boards"),
                             "source": ctx["screen"].get("source"),
                             "picks": [{k: p.get(k) for k in
