@@ -725,10 +725,11 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
     dropped_val = [
         {"code": p["code"], "name": p.get("name", ""), "reason": p["dropped_reason"]}
         for p in ranked if p.get("dropped_reason") and p["code"] in would_in]
+    # 这行是给跨轮复盘用的实证日志，缺字段也不能带崩整条 screen（旁路一律 .get）
     warn("Top%d 合成排序: %s" % (
         len(picks),
-        " ".join(f"{p['code']}:{p['comp']['total']}"
-                 f"({'出现' + str(p['n_samples']) + '/' + str(p['n_runs']) + '次'})"
+        " ".join(f"{p.get('code')}:{(p.get('comp') or {}).get('total', '?')}"
+                 f"({p.get('n_samples', '?')}/{p.get('n_runs', '?')}次)"
                  for p in picks)))
     picks_by_code = {p["code"] for p in picks}
     prots_missing = [p for p in prots if p["code"] not in picks_by_code]

@@ -797,3 +797,236 @@ def test_calibration_refuses_conclusion_on_small_sample(tmp_path, capsys):
     assert out.returncode == 0, out.stderr[-600:]
     assert "样本不足" in out.stdout and "PE 阈值保持关闭" in out.stdout
     assert "候选" not in out.stdout.split("## 结论")[1].split("样本不足")[0]
+
+
+# ════════════════════════════════════════════════════════════════════
+# 追加用例（2026-12-22 夜）：每条对应一个「我这里可能已经犯的错」
+# ════════════════════════════════════════════════════════════════════
+
+# ---------- 估值源解析的失败形状 ----------
+def test_fetch_tdx_skips_null_and_parses_flat_result(monkeypatch):
+    """北交所回 null、字段平铺在 result 顶层、ErrorId≠0 —— 三种真实形状都不能炸。"""
+    calls = []
+
+    class R:
+        def __init__(self, body):
+            self._b = body
+
+        def read(self):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=0):
+        body = json.loads(req.data.decode())
+        code = body["params"]["stock_code"]
+        calls.append(code)
+        if code.endswith(".BJ"):
+            out = {"result": {"ErrorId": "0", "Value": None}}          # 实测北交所
+        elif code.endswith(".SZ"):
+            out = {"result": {"ErrorId": "0", "DynaPE": "29.91", "Zsz": "976.15",
+                              "PB_MRQ": "2.79"}}                        # 实测平铺
+        else:
+            out = {"result": {"ErrorId": "10", "Msg": "need download data"}}
+        return R(json.dumps(out).encode())
+
+    monkeypatch.setattr(V, "_tunnel_up", lambda: True)
+    monkeypatch.setattr(V.urllib.request, "urlopen", fake_urlopen)
+    got = V.fetch_tdx(["600938", "002938", "832566"], warn=lambda m: None)
+    assert set(got) == {"002938"}                       # null 与 ErrorId 都不算有数
+    assert got["002938"]["pe_dyn"] == 29.91 and got["002938"]["pb"] == 2.79
+    assert got["002938"]["mcap_yi"] == 976.15
+    assert got["002938"]["pe_ttm"] is None              # 缺字段 → None，不是 0
+    assert calls == ["600938.SH", "002938.SZ", "832566.BJ"]
+
+
+def test_tunnel_down_warns_then_uses_tencent(monkeypatch):
+    """主源不可达必须说清楚（否则用户以为数字来自通达信）。"""
+    monkeypatch.setattr(V, "_tunnel_up", lambda: False)
+    warns = []
+    assert V.fetch_tdx(["600938"], warn=warns.append) == {}
+    assert any("TQ Local 不可达" in w for w in warns)
+    monkeypatch.setattr(V, "fetch_tdx", lambda codes, warn=None: {})
+    monkeypatch.setattr(V, "fetch_tencent", lambda codes, warn=None: {
+        "600938": {"pe_ttm": 10.3, "mcap_yi": 14344.54, "src": "腾讯"}})
+    m = V.fetch_valuation(["600938"], warn=lambda m: None)
+    assert m["600938"]["src"] == "腾讯"
+
+
+def test_tencent_network_error_is_not_treated_as_zero(monkeypatch):
+    """公网失败 → 空 + warn；绝不能变成「估值 0」把股票全杀掉。"""
+    def boom(req, timeout=0):
+        raise OSError("connect timeout")
+    monkeypatch.setattr(V.urllib.request, "urlopen", boom)
+    warns = []
+    assert V.fetch_tencent(["600938"], warn=warns.append) == {}
+    assert any("腾讯估值源失败" in w for w in warns)
+    picks = [{"code": "600938"}, {"code": "832566"}]
+    assert len(V.apply_to_picks(picks, {}, warn=lambda m: None)) == 2
+
+
+def test_gate_keeps_order_and_ignores_unknown_pe(monkeypatch):
+    monkeypatch.setenv("EVENT_MIN_MCAP_YI", "30")
+    monkeypatch.setenv("EVENT_PE_MAX", "50")
+    picks = [{"code": "A", "name": "甲"}, {"code": "B", "name": "乙"},
+             {"code": "C", "name": "丙"}]
+    val = {"A": {"mcap_yi": 500.0},                      # pe_ttm 未知 → 不碰 PE 闸
+           "B": {"mcap_yi": 400.0, "pe_ttm": 90.0},      # 超上限 → 剔
+           "C": {"mcap_yi": 200.0}}
+    kept = V.apply_to_picks(picks, val, warn=lambda m: None)
+    assert [p["code"] for p in kept] == ["A", "C"]       # 顺序不变、只剔 B
+
+
+# ---------- 门槛后补位（screen 级，验证「5 只不会变 3 只」）----------
+def test_screen_fills_top_n_after_gate(monkeypatch):
+    from src.event import mapping as Mp
+    from src.event import valuation as Val
+
+    codes = [f"6000{i:02d}" for i in range(8)]
+    cands = [{"code": c, "name": f"股{c}", "main_business": "主营", "boards": ["PCB概念"]}
+             for c in codes]
+    ranked = [dict(c, comp={"total": 80.0 - i, "parts": {}, "unstable": False},
+                   n_samples=3, n_runs=3, benefit_median=70.0, benefit_spread=0)
+              for i, c in enumerate(cands)]
+
+    monkeypatch.setattr(Mp, "locate_protagonists", lambda prot, warn=None: [])
+    monkeypatch.setattr(Mp, "load_concept_map", lambda warn=None: (["PCB概念"], {}))
+    monkeypatch.setattr(Mp, "pick_boards", lambda ev, menu, warn=None: ["PCB概念"])
+    monkeypatch.setattr(Mp, "candidates_from_map", lambda boards, m: [dict(c) for c in cands])
+    monkeypatch.setattr(Mp, "coarse_filter", lambda ev, cs, warn=None: cs)
+    monkeypatch.setattr(Mp, "ground", lambda cs, warn=None: (cs, 0))
+    def fake_score(ev, cs, top=5, warn=None):
+        # 生产里 screen 传的是 top+3；这里必须回带 comp 的 ranked，模拟真实返回形状
+        return ranked[:top], "理由"
+    monkeypatch.setattr(Mp, "score", fake_score)
+    monkeypatch.setattr(Mp, "deep_dive", lambda ev, ps, warn=None: {})
+    # 市值门槛：前 5 名里杀掉 1 只，第 6/7 名必须补进来
+    monkeypatch.setattr(Val, "fetch_valuation", lambda codes, warn=None: {
+        c: {"mcap_yi": 20.0 if c in ("600002", "600006") else 500.0} for c in codes})
+    monkeypatch.setenv("EVENT_MIN_MCAP_YI", "30")
+    monkeypatch.delenv("EVENT_PE_MAX", raising=False)
+
+    res = Mp.screen({"event_summary": "e", "direction": "利好"}, top=5, min_cands=2,
+                    warn=lambda m: None)
+    assert [p["code"] for p in res["picks"]] == ["600000", "600001", "600003", "600004", "600005"]
+    assert len(res["picks"]) == 5, "门槛杀掉后必须补位，不能缩水成 4 只"
+    # 只报「本来会进 Top5」的被剔者；第 7 名那种本来也进不了，不该占卡片一行
+    assert [d["code"] for d in res["dropped_valuation"]] == ["600002"]
+    assert res["valuation"].keys() == {p["code"] for p in res["picks"]}
+
+
+# ---------- 台账 ----------
+def test_telemetry_path_follows_database_path(monkeypatch, tmp_path):
+    from src.event.telemetry import telemetry_path
+    monkeypatch.delenv("EVENT_TELEMETRY_PATH", raising=False)
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "sub" / "stock_analysis.db"))
+    assert telemetry_path() == str(tmp_path / "sub" / "event_picks.jsonl")
+    monkeypatch.setenv("EVENT_TELEMETRY_PATH", str(tmp_path / "explicit.jsonl"))
+    assert telemetry_path() == str(tmp_path / "explicit.jsonl")   # 显式优先
+
+
+def test_build_records_survives_thin_picks():
+    """老数据/异常路径缺 comp、val、采样字段：不许 KeyError（台账是旁路）。"""
+    from src.event.telemetry import build_records
+    rows = build_records({}, {"picks": [{"code": "600000", "name": "薄记录"}],
+                              "dropped_valuation": [{"code": "1", "name": "x",
+                                                     "dropped_reason": "r"}]})
+    assert len(rows) == 2
+    assert rows[0]["comp_total"] is None and rows[0]["pe_ttm"] is None
+    assert rows[0]["chain"] == "" and rows[1]["drop_reason"] == "r"
+
+
+def test_telemetry_appends_are_all_valid_jsonl(tmp_path, monkeypatch):
+    """半行会让校准静默丢样本——落盘必须保证每行可解析。"""
+    from src.event.telemetry import record
+    monkeypatch.setenv("EVENT_TELEMETRY_PATH", str(tmp_path / "p.jsonl"))
+    for i in range(3):
+        record({"event_summary": f"e{i}"}, {"picks": [{"code": f"60000{i}"}]},
+               warn=lambda m: None)
+    lines = (tmp_path / "p.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+    for l in lines:
+        json.loads(l)
+
+
+# ---------- 校准脚本 ----------
+def _run_calibration(tmp_path, args=()):
+    import subprocess
+    root = pathlib.Path(__file__).resolve().parents[1]
+    return subprocess.run([sys.executable, str(root / "scripts" / "event_pe_calibration.py")]
+                          + list(args), capture_output=True, text=True, cwd=str(root))
+
+
+def _mk_ledger(tmp_path, n=4, bars_days=12, horizon=5, extra_bad=0):
+    import sqlite3
+    jl = tmp_path / "picks.jsonl"
+    rows = [{"run_date": "2026-12-01", "code": f"60000{i}", "name": f"股{i}",
+             "dropped": False, "pe_ttm": 90.0 + i, "chain": "中游制造",
+             "stage_role": "吃矿"} for i in range(n)]
+    lines = [json.dumps(r, ensure_ascii=False) for r in rows]
+    lines += ['{"run_date": "2026-12-01", "code": "trunc'][:extra_bad]     # 半行
+    jl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    db = tmp_path / "db.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("create table stock_daily (code text, date text, close real)")
+    for i in range(n):
+        for d in range(1, bars_days + 1):
+            con.execute("insert into stock_daily values (?,?,?)",
+                        (f"60000{i}", f"2026-12-{d:02d}", 10.0 + d * 0.5))
+    con.commit(); con.close()
+    return jl, db
+
+
+def test_calibration_counts_bad_lines_instead_of_losing_silently(tmp_path):
+    jl, db = _mk_ledger(tmp_path, n=4, extra_bad=1)
+    out = _run_calibration(tmp_path, ["--jsonl", str(jl), "--db", str(db), "--horizon", "5"])
+    assert out.returncode == 0, out.stderr[-500:]
+    assert "坏行 1 条已跳过" in out.stdout        # 丢样本必须说出来
+
+
+def test_calibration_missing_db_exits_nonzero(tmp_path):
+    """库不存在 → 非零退出；不许 exit 0 假装「跑过了、没问题」。"""
+    jl, _ = _mk_ledger(tmp_path, n=4)
+    out = _run_calibration(tmp_path, ["--jsonl", str(jl),
+                                      "--db", str(tmp_path / "nope.db"), "--horizon", "5"])
+    assert out.returncode == 1
+    assert "读不到行情" in out.stdout
+
+
+def test_calibration_missing_ledger_exits_nonzero(tmp_path):
+    out = _run_calibration(tmp_path, ["--jsonl", str(tmp_path / "none.jsonl")])
+    assert out.returncode == 1 and "没有台账" in out.stdout
+
+
+def test_calibration_gate_is_a_real_parameter(tmp_path):
+    """同一批样本：--min-n 3 应判「够」，默认 10 应判「样本不足」——闸门不是硬编码。"""
+    jl, db = _mk_ledger(tmp_path, n=4)
+    strict = _run_calibration(tmp_path, ["--jsonl", str(jl), "--db", str(db),
+                                         "--horizon", "5", "--min-total", "3"])
+    loose = _run_calibration(tmp_path, ["--jsonl", str(jl), "--db", str(db), "--horizon", "5"])
+    assert "PE 阈值保持关闭" in loose.stdout and "样本不足" in loose.stdout
+    assert "PE 阈值保持关闭" not in strict.stdout
+    assert "人工核" in strict.stdout
+
+
+def test_calibration_window_shortage_is_not_zero_return(tmp_path):
+    """只有 6 根K线却要 20 日窗口 → 必须算「窗口不足」，不能报 0% 收益。"""
+    jl, db = _mk_ledger(tmp_path, n=4, bars_days=6)
+    out = _run_calibration(tmp_path, ["--jsonl", str(jl), "--db", str(db), "--horizon", "20"])
+    assert out.returncode == 0
+    assert "窗口不足/无行情 4 条" in out.stdout
+    assert "无可判定样本" in out.stdout
+    assert "| 0.00 |" not in out.stdout        # 没有把缺失伪造成 0 收益
+
+
+# ---------- 渲染的缺值形状 ----------
+def test_val_line_without_asof_or_partial_fields():
+    from src.event.api import _val_line
+    only_mcap = _val_line({"val": {"mcap_yi": 78.7, "src": "腾讯"}})
+    assert "总市值 78.7亿" in only_mcap and "None" not in only_mcap
+    no_asof = _val_line({"val": {"pe_ttm": 12.0, "src": "TQ Local"}})
+    assert "12(TTM)" in no_asof and "None-None-None" not in no_asof

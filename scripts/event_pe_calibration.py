@@ -40,8 +40,9 @@ def pe_bucket(pe: Optional[float]) -> str:
     return "PE缺失"
 
 
-def load_rows(path: str) -> List[dict]:
-    rows = []
+def load_rows(path: str) -> tuple[List[dict], int]:
+    """返回 (记录, 坏行数)。坏行必须计数并打出来——静默跳过等于丢样本当没事。"""
+    rows, bad = [], 0
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -50,8 +51,8 @@ def load_rows(path: str) -> List[dict]:
             try:
                 rows.append(json.loads(line))
             except json.JSONDecodeError:
-                continue      # 半行（写入被中断）跳过，但会在末尾计数
-    return rows
+                bad += 1      # 半行（写入被中断/磁盘满）
+    return rows, bad
 
 
 def load_bars(db: str, codes: List[str]) -> Dict[str, List[tuple]]:
@@ -133,10 +134,11 @@ def main() -> int:
         print(f"❌ 没有台账文件：{jl}\n   （事件模式跑过之后才会生成；"
               f"Actions 上要确认 DATABASE_PATH 指向工作区外，否则每轮被清）")
         return 1
-    rows = load_rows(jl)
+    rows, bad = load_rows(jl)
     picked = [r for r in rows if not r.get("dropped")]
     dropped = [r for r in rows if r.get("dropped")]
-    print(f"台账 {jl}\n共 {len(rows)} 条：入选 {len(picked)}、门槛剔除 {len(dropped)}")
+    print(f"台账 {jl}\n共 {len(rows)} 条：入选 {len(picked)}、门槛剔除 {len(dropped)}"
+          + (f"、**坏行 {bad} 条已跳过**（台账可能被中断写入截断，查一下）" if bad else ""))
     for r in picked:
         r["pe_bucket"] = pe_bucket(r.get("pe_ttm"))
 
