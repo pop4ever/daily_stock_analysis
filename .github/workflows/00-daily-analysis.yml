@@ -54,8 +54,12 @@ jobs:
 
       # 数据库与事件台账必须落在工作区外：actions/checkout 每轮清 untracked 文件
       # （实测 logs/ 只剩当天、stock_daily 只有单轮 K 线 215 行 → 断点续传等于没有、
-      #  台账永远攒不起来）。库与台账（同目录 event_picks.jsonl）落 ~/.dsa-data/。
-      # 注：job 级 env 里不能用 runner 上下文（实测 gh 422 Unrecognized named-value）。
+      #  台账永远攒不起来）。库与台账（同目录 event_picks.jsonl）落 ~/dsa-data/。
+      # 注 1：job 级 env 里不能用 runner 上下文（实测 gh 422 Unrecognized named-value）。
+      # 注 2：库同目录的 analysis_run_state.json（当日去重 marker）**当前只写不读**——
+      #   它只在 `main.py --schedule` 的 startup-immediate 路径被消费，CI 走的是一次性 CLI。
+      #   若将来把 CI 改成常驻 --schedule，同日 full marker 会按设计抑制重跑，
+      #   穿透方式：--force-run 或 SCHEDULE_STARTUP_DEDUP=false。
       - name: 数据目录（工作区外，跨 run 存活）
         run: |
           mkdir -p "$HOME/dsa-data"

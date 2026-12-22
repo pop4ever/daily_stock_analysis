@@ -151,9 +151,24 @@ def _val_line(p: dict) -> str:
                          f"总市值 {_yi(v.get('mcap_yi'))}",
                          _yi(v.get("float_mcap_yi")) and
                          f"流通 {_yi(v.get('float_mcap_yi'))}") if x]
-    tail = f"（{v.get('src', '?')}"
-    tail += f"，{v['asof'][:4]}-{v['asof'][4:6]}-{v['asof'][6:8]}" if v.get("asof") else ""
-    tail += "）"
+    # 来源只列**这一行真显示了的字段**的源：px（现价，只显示在台账里）来自腾讯时，
+    # 整只标 "TQ Local+腾讯" 会让读者以为 PE/市值也是双源核对过的
+    shown = ("pe_ttm", "pe_dyn", "pb", "dy_ratio", "mcap_yi", "float_mcap_yi")
+    prov = v.get("prov") or {}
+    srcs, asofs = [], []
+    for k in shown:
+        pr = prov.get(k) or {}
+        if pr.get("src") and pr["src"] not in srcs:
+            srcs.append(pr["src"])
+        if pr.get("asof") and pr["asof"] not in asofs:
+            asofs.append(pr["asof"])
+    src_label = "+".join(sorted(srcs)) if srcs else (v.get("src") or "?")   # 排序保证同一份数不同字段顺序下标注一致
+    if not asofs and v.get("asof"):
+        asofs = [str(v["asof"])]      # 老记录/无 prov 时退回记录级数据日期，别把日期弄丢
+    if asofs:
+        fmt = "、".join(f"{a[:4]}-{a[4:6]}-{a[6:8]}" if len(a) >= 8 else a for a in asofs)
+        src_label += f"，{fmt}"
+    tail = f"（{src_label}）"
     return "估值：" + "｜".join(parts) + tail
 
 
@@ -262,10 +277,22 @@ def event_context_markdown(ctx: dict) -> str:
         if detail:
             lines.append("   - " + "｜".join(detail))
         lines.append("   - " + _val_line(p))
+    # 同一只股票只出一行：主角被门槛剔掉时，"门槛剔除"与"事件主体"两条合并成一条
+    prot_codes = {p.get("code") for p in scr.get("protagonists", []) or []}
     for d in scr.get("dropped_valuation", []) or []:
-        lines.append(f"⚠️ 门槛剔除 {d.get('name')}（{d.get('code')}）：{d.get('reason')}")
-    for p in scr.get("prots_missing", []):
-        lines.append(f"⚠️ 事件主体 {p.get('name')}（{p.get('code')}）未进 Top，见个股报告复核")
+        tag = "🎯事件主体 " if d.get("code") in prot_codes else ""
+        why = d.get("dropped_reason") or d.get("reason") or "估值/市值不达标"
+        lines.append(f"⚠️ 门槛剔除 {tag}{d.get('name')}（{d.get('code')}）：{why}，不做个股分析")
+    for p in scr.get("prots_dropped", []) or []:
+        if p.get("code") in {d.get("code") for d in scr.get("dropped_valuation", []) or []}:
+            continue      # 上面那行已经带过「🎯事件主体」了
+        lines.append(f"⚠️ 事件主体 {p.get('name')}（{p.get('code')}）被门槛剔除，不做个股分析")
+    # 原先写「见个股报告复核」是假话：stock_codes 只取 picks，落选主角根本没有报告
+    for p in scr.get("prots_missing", []) or []:
+        lines.append(f"⚠️ 事件主体 {p.get('name')}（{p.get('code')}）未进 Top-{len(scr.get('picks') or [])}，本轮不做个股分析")
+    if scr.get("valuation_error"):
+        lines.append(f"⚠️ 本轮估值/市值门槛不可用（{scr['valuation_error']}），"
+                     f"标的未按市值筛选")
 
     if dd.get("falsify"):
         lines.append("")

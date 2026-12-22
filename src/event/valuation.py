@@ -39,6 +39,9 @@ TX_NAME, TX_PRICE, TX_TIME = 1, 3, 30
 TX_PE_TTM, TX_PE_STATIC, TX_PB = 39, 52, 46
 TX_FLOAT_MCAP, TX_TOTAL_MCAP = 44, 45   # 单位：亿元
 TX_TIMEOUT = float(os.environ.get("EVENT_VALUATION_TIMEOUT", "15"))
+# 单只 TQ 请求的超时。正常 RTT 是 0.01s 量级，原先的 20s 是 2000 倍余量：
+# 隧道死洞时 8 只 × 20s = 160s 全花在等一个不会来的回包上。
+TDX_TIMEOUT = float(os.environ.get("EVENT_TDX_TIMEOUT", "5"))
 
 
 def to_tdx_code(code: str) -> Optional[str]:
@@ -94,7 +97,11 @@ def _tunnel_up() -> bool:
         subprocess.run(
             ["ssh", "-M", "-S", TDX_CTL, "-f", "-N",
              "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=5",
+             # ServerAlive 不是可选：这条 master 起完不关（复用给别的消费端），
+             # 没有保活参数时 win11 睡眠后会留一个 TCP 半开僵尸，下次 ssh -M 撞上
+             # 僵尸占的端口直接失败（mapping.py 里记录过 2026-12-22 的同类现象）。
              "-o", "BatchMode=yes",
+             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
              f"-L{TDX_LOCAL_PORT}:127.0.0.1:{TDX_REMOTE_PORT}", TDX_SSH_HOST],
             capture_output=True, timeout=12)
         return bool(subprocess.run(["bash", "-c", probe], capture_output=True,
@@ -119,7 +126,7 @@ def fetch_tdx(codes: List[str], warn: Callable[[str], None] = lambda m: None) ->
                                "params": {"stock_code": tcode, "field_list": TDX_FIELDS}}).encode()
             req = urllib.request.Request(TDX_URL, data=body,
                                          headers={"Content-Type": "application/json; charset=utf-8"})
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=TDX_TIMEOUT) as r:
                 d = json.loads(r.read().decode("utf-8", "replace"))
             res = d.get("result") or {}
             v = res.get("Value") or (res if res.get("DynaPE") else None)
@@ -138,6 +145,10 @@ def fetch_tdx(codes: List[str], warn: Callable[[str], None] = lambda m: None) ->
             }
         except Exception as e:  # noqa: BLE001
             warn(f"TQ Local {code} 取数失败 {type(e).__name__}: {str(e)[:60]}")
+            # 首败即放弃剩余：失败几乎总是整条通道的问题（隧道/客户端），不是单只的；
+            # 剩下每只再等一个超时要白等 TDX_TIMEOUT × 剩余只数
+            warn(f"TQ Local 通道异常，跳过剩余标的，估值改由备源补")
+            break
     return out
 
 
@@ -173,6 +184,9 @@ def fetch_tencent(codes: List[str], warn: Callable[[str], None] = lambda m: None
             "mcap_yi": _f(f[TX_TOTAL_MCAP]),
             "float_mcap_yi": _f(f[TX_FLOAT_MCAP]),
             "mainbiz": None,
+            # 选股当时的现价：落台账后不可变，是后验收益唯一稳定的基准锚
+            # （当日日 K 是 save_daily_data 的 UPSERT，盘中跑写进去的是未收盘半根）
+            "px": _f(f[TX_PRICE]),
             "asof": f[TX_TIME][:8] if len(f) > TX_TIME else "",
             "src": "腾讯",
         }
@@ -180,16 +194,36 @@ def fetch_tencent(codes: List[str], warn: Callable[[str], None] = lambda m: None
 
 
 def fetch_valuation(codes: List[str], warn: Callable[[str], None] = print) -> Dict[str, dict]:
-    """主源打底，备源**逐字段补洞**（不整只覆盖，避免把 TQ 的股息率弄丢）。"""
-    merged = {c: dict(v) for c, v in fetch_tdx(codes, warn=warn).items()}
-    for c, v in fetch_tencent(codes, warn=warn).items():
-        cur = merged.setdefault(c, {})
-        for k, val in v.items():
-            if cur.get(k) in (None, "") and val not in (None, ""):
+    """主源打底，备源**逐字段补洞**（不整只覆盖，避免把 TQ 的股息率弄丢）。
+
+    每个字段单独记来源与数据日期（`rec["prov"][field] = {"src","asof"}`）。
+    两源的同名口径并不相同（实测同一只：TQ `StaticPE_TTM 10.13` 对腾讯 `PE_TTM 10.30`，
+    报告期基准不同；TQ `DynaPE` 干脆等于腾讯的**静**PE）。整条记录只标一个 src 的话，
+    TQ 回 null 的标的会静默换口径，几周后台账里的 PE 分桶就是两种口径的混合平均——
+    正是这套台账本来要防的"拍脑袋"。所以：来源记到字段级，台账落 pe_src/mcap_src。
+    """
+    merged: Dict[str, dict] = {}
+    prov: Dict[str, dict] = {}
+    for src_name, src_map in (("TQ Local", fetch_tdx(codes, warn=warn)),
+                              ("腾讯", fetch_tencent(codes, warn=warn))):
+        for c, v in src_map.items():
+            cur = merged.setdefault(c, {})
+            pr = prov.setdefault(c, {})
+            for k, val in v.items():
+                if k in ("src", "asof") or val in (None, ""):
+                    continue
+                if cur.get(k) not in (None, ""):
+                    continue          # 主源优先，已填的字段不被备源改写
                 cur[k] = val
-        if cur:
-            srcs = {s for s in (merged[c].get("src"), v.get("src")) if s}
-            merged[c]["src"] = "+".join(sorted(srcs))
+                pr[k] = {"src": src_name, "asof": str(v.get("asof") or "")}
+        for c in list(merged):
+            used = {p["src"] for p in prov.get(c, {}).values()}
+            # src 只列真的贡献了字段的源：原先无条件拼 "TQ Local+腾讯"，
+            # 腾讯一个字段都没补上也标双源，卡片与台账都在说假话
+            merged[c]["src"] = "+".join(sorted(used))
+            merged[c]["prov"] = prov.get(c, {})
+            a = (prov.get(c, {}).get("mcap_yi") or prov.get(c, {}).get("pe_ttm") or {})
+            merged[c]["asof"] = a.get("asof", "")
     got = [c for c, v in merged.items() if _num_key(v, "pe_ttm", "mcap_yi")]
     if not got:
         warn("估值数据全部不可用——本轮卡片将标注「估值不可用」，不做任何剔除")

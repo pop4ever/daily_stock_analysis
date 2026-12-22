@@ -72,15 +72,31 @@ def load_bars(db: str, codes: List[str]) -> Dict[str, List[tuple]]:
     return dict(out)
 
 
-def fwd_ret(bars: List[tuple], run_date: str, horizon: int) -> Optional[float]:
-    """run_date 当日或之后第一根为基准，往后数 horizon 根；窗口不足返回 None。"""
+def fwd_ret(bars: List[tuple], run_date: str, horizon: int,
+            px: Optional[float] = None) -> Optional[float]:
+    """后验收益。基准的取法决定结论能不能看，所以只允许两种、且分开计数：
+
+    1. **首选 `px`**（选股当时抓到的现价，落台账后不可变）。盘后跑和盘中跑都可比。
+    2. 没有 `px` 才退回 K 线基准：取 run_date **之后**第一根 bar 的 close。
+       不能用当日 bar：`save_daily_data` 是 (code,date) 的 UPSERT，盘中跑写进去的是
+       未收盘半根、同日之后再抓还会被改写 —— 基准价可变，同一份台账跑两次结果不同；
+       而且事件股当日多冲高，盘中价当基准会让后验收益**系统性偏高**。
+
+    窗口不足返回 None（调用方计入剔除，绝不当 0 收益）。
+    """
     if not bars:
         return None
-    base = next((i for i, (d, _) in enumerate(bars) if d >= run_date), None)
-    if base is None or base + horizon >= len(bars):
+    base = next((i for i, (d, _) in enumerate(bars) if d > run_date), None)
+    if base is None:
         return None
-    p0 = bars[base][1]
-    p1 = bars[base + horizon][1]
+    if px and px > 0:
+        j = base + horizon - 1
+        if j >= len(bars):
+            return None
+        return (bars[j][1] / px - 1.0) * 100.0
+    if base + horizon >= len(bars):
+        return None
+    p0, p1 = bars[base][1], bars[base + horizon][1]
     return (p1 / p0 - 1.0) * 100.0 if p0 else None
 
 
@@ -89,13 +105,20 @@ def summarize(rows: List[dict], bars: Dict[str, List[tuple]], horizon: int,
     """按 key 分桶出后验收益表；返回「是否够定线」。"""
     cells: Dict[str, List[float]] = defaultdict(list)
     lack = 0
+    n_anchor = n_bar = 0
     for r in rows:
         k = str(r.get(key) or "（无）")
-        v = fwd_ret(bars.get(str(r.get("code", ""))) or [], str(r.get("run_date", "")), horizon)
+        px = r.get("px_at_screen")
+        v = fwd_ret(bars.get(str(r.get("code", ""))) or [], str(r.get("run_date", "")),
+                    horizon, px=px if isinstance(px, (int, float)) else None)
         if v is None:
             lack += 1
         else:
             cells[k].append(v)
+            if isinstance(px, (int, float)) and px > 0:
+                n_anchor += 1
+            else:
+                n_bar += 1
     total = sum(len(v) for v in cells.values())
     print(f"\n## {title}｜{horizon} 交易日后验收益")
     print(f"\n| {key} | n | 中位% | 均值% | 胜率% |")
@@ -109,7 +132,9 @@ def summarize(rows: List[dict], bars: Dict[str, List[tuple]], horizon: int,
               f"| {statistics.mean(vs):+.2f} | {win:.0f} |")
     if not cells:
         print(f"| （无可判定样本） | 0 | - | - | - |")
-    print(f"\n可判定 {total} 条；后验窗口不足/无行情 {lack} 条（已剔除，不计入任何一桶）。")
+    print(f"\n可判定 {total} 条；后验窗口不足/无行情 {lack} 条（已剔除，不计入任何一桶）。"
+          f"\n基准口径：现价锚 {n_anchor} 条 / 次根K线 {n_bar} 条"
+          f"（两种口径混合时**不要**跨行比大小，先看能不能把 K线基准那批补上现价）")
     return enough
 
 
@@ -135,9 +160,23 @@ def main() -> int:
               f"Actions 上要确认 DATABASE_PATH 指向工作区外，否则每轮被清）")
         return 1
     rows, bad = load_rows(jl)
+    # 同一事件同一标的只算一条：盘中 probe 每小时跑、推送失败会重试、手动可重跑，
+    # 重复行不是独立样本（同一天的后验收益完全相关），留着就是把 n 灌水
+    seen, uniq = set(), []
+    for r in rows:
+        fp = str(r.get("event_fp") or "") or (str(r.get("run_date", "")) + "|"
+                                             + str(r.get("event_summary", ""))[:40])
+        k = (fp, str(r.get("code", "")))
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(r)
+    dup = len(rows) - len(uniq)
+    rows = uniq
     picked = [r for r in rows if not r.get("dropped")]
     dropped = [r for r in rows if r.get("dropped")]
-    print(f"台账 {jl}\n共 {len(rows)} 条：入选 {len(picked)}、门槛剔除 {len(dropped)}"
+    print(f"台账 {jl}\n共 {len(rows)} 条（重复事件标的已去重 {dup} 条）："
+          f"入选 {len(picked)}、门槛剔除 {len(dropped)}"
           + (f"、**坏行 {bad} 条已跳过**（台账可能被中断写入截断，查一下）" if bad else ""))
     for r in picked:
         r["pe_bucket"] = pe_bucket(r.get("pe_ttm"))

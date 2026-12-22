@@ -634,8 +634,12 @@ def test_fetch_valuation_merges_per_field(monkeypatch):
     assert m["600938"]["pe_ttm"] == 10.13          # 主源优先，不被备源覆盖
     assert m["600938"]["dy_ratio"] == 4.35          # 备源没有的字段保留
     assert m["600938"]["mainbiz"] == "油气销售"
-    assert "TQ Local" in m["600938"]["src"] and "腾讯" in m["600938"]["src"]
+    # 腾讯一个字段都没补上 → src 不许写 "TQ Local+腾讯"（原先无条件拼双源，卡片在说假话）
+    assert m["600938"]["src"] == "TQ Local"
     assert m["832566"]["src"] == "腾讯"             # 北交所只有备源有数
+    # 字段级来源：两源 PE 口径不同，混进同一个桶就是两种估计量取平均
+    assert m["600938"]["prov"]["pe_ttm"] == {"src": "TQ Local", "asof": "20261222"}
+    assert m["832566"]["prov"]["pe_ttm"]["src"] == "腾讯"
 
 
 def test_valuation_unavailable_does_not_drop(monkeypatch):
@@ -768,9 +772,14 @@ def test_pe_bucket_edges_and_fwd_window_guard(tmp_path):
     assert epc.pe_bucket(20.0) == "PE 0-20" and epc.pe_bucket(20.1) == "PE 20-40"
     assert epc.pe_bucket(200.0) == "PE 80+" and epc.pe_bucket(None) == "PE缺失"
     bars = [("2026-12-01", 10.0), ("2026-12-02", 11.0), ("2026-12-03", 12.0)]
-    assert epc.fwd_ret(bars, "2026-12-01", 1) == pytest.approx(10.0)   # +1 日 +10%
-    assert epc.fwd_ret(bars, "2026-12-02", 1) == pytest.approx(100.0 / 11.0)
+    # K线基准：取 run_date **之后**第一根为基准；当日 bar 是 UPSERT 的可变半根，不能用
+    assert epc.fwd_ret(bars, "2026-12-01", 1) == pytest.approx(100.0 / 11.0)
+    # 现价锚：选股当时 10 元、次根收 11 → +10%（盘中/盘后同口径）
+    assert epc.fwd_ret(bars, "2026-12-01", 1, px=10.0) == pytest.approx(10.0)
+    assert epc.fwd_ret(bars, "2026-12-02", 1, px=11.0) == pytest.approx(100.0 / 11.0)
     assert epc.fwd_ret(bars, "2026-12-01", 5) is None        # 窗口不足 → None（不是 0）
+    assert epc.fwd_ret(bars, "2026-12-03", 1) is None        # 之后再无 bar → 不可判定
+    assert epc.fwd_ret(bars, "2026-12-02", 3, px=11.0) is None   # 锚定价同样要够窗口
     assert epc.fwd_ret([], "2026-12-01", 1) is None
 
 
@@ -1030,3 +1039,222 @@ def test_val_line_without_asof_or_partial_fields():
     assert "总市值 78.7亿" in only_mcap and "None" not in only_mcap
     no_asof = _val_line({"val": {"pe_ttm": 12.0, "src": "TQ Local"}})
     assert "12(TTM)" in no_asof and "None-None-None" not in no_asof
+
+
+# ---------- 评审回来的缺陷闭合（云端 critic/architect 各独立命中第一条）----------
+def _mock_screen(monkeypatch, mcap_low=("600002", "600006"), val_raises=None,
+                 n_cands=8, top=5):
+    """搭一条可控的 screen：8 只候补、合成分递减、指定代码市值低于门槛。"""
+    from src.event import mapping as Mp
+    from src.event import valuation as Val
+
+    codes = [f"6000{i:02d}" for i in range(n_cands)]
+    cands = [{"code": c, "name": f"股{c}", "main_business": "主营", "boards": ["PCB概念"]}
+             for c in codes]
+    ranked = [dict(c, comp={"total": 80.0 - i, "parts": {"evidence": 20}, "unstable": False},
+                   n_samples=3, n_runs=3, benefit_median=70.0, benefit_spread=0)
+              for i, c in enumerate(cands)]
+
+    monkeypatch.setattr(Mp, "locate_protagonists", lambda prot, warn=None: [])
+    monkeypatch.setattr(Mp, "load_concept_map", lambda warn=None: (["PCB概念"], {}))
+    monkeypatch.setattr(Mp, "pick_boards", lambda ev, menu, warn=None: ["PCB概念"])
+    monkeypatch.setattr(Mp, "candidates_from_map",
+                        lambda boards, m: [dict(c) for c in cands])
+    monkeypatch.setattr(Mp, "coarse_filter", lambda ev, cs, warn=None: cs)
+    monkeypatch.setattr(Mp, "ground", lambda cs, warn=None: (cs, 0))
+
+    def fake_score(ev, cs, top=5, warn=None):
+        # 必须回带 comp/采样字段的 ranked：生产 screen() 传的是 top+3，
+        # 回薄对象会让断言通过、缺陷溜过（这个形状我在一轮里写错过两次）
+        return ranked[:top], "理由"
+    monkeypatch.setattr(Mp, "score", fake_score)
+    monkeypatch.setattr(Mp, "deep_dive", lambda ev, ps, warn=None: {})
+
+    def fake_val(codes, warn=None):
+        if val_raises:
+            raise val_raises
+        return {c: {"mcap_yi": 20.0 if c in mcap_low else 500.0,
+                    "pe_ttm": 12.0, "px": 8.0,
+                    "prov": {"mcap_yi": {"src": "TQ Local", "asof": "20261222"}},
+                    "src": "TQ Local"} for c in codes}
+    monkeypatch.setattr(Val, "fetch_valuation", fake_val)
+    monkeypatch.setenv("EVENT_MIN_MCAP_YI", "30")
+    monkeypatch.delenv("EVENT_PE_MAX", raising=False)
+    return Mp.screen({"event_summary": "e", "direction": "利好"}, top=top,
+                     min_cands=2, warn=lambda m: None)
+
+
+def test_screen_dropped_rows_carry_reason_and_valuation(monkeypatch):
+    """被剔那行必须带 dropped_reason + val 快照。
+
+    真出过的事故：screen() 把它投影成 {code,name,reason}，而 telemetry 读
+    dropped_reason 与 val → 台账里 000504 那行变成 drop_reason=''、mcap=None、
+    val_src=''，「为什么剔、当时多大」全丢，将来复盘「门槛放 20 亿会漏谁」答不上来。
+    """
+    res = _mock_screen(monkeypatch)
+    assert [d["code"] for d in res["dropped_valuation"]] == ["600002"]
+    d = res["dropped_valuation"][0]
+    assert d["dropped_reason"] and "30" in d["dropped_reason"]
+    assert d["val"]["mcap_yi"] == 20.0                     # 当时的市值快照在
+    assert d["val"]["prov"]["mcap_yi"]["src"] == "TQ Local"
+    assert d["comp"]["total"] == 78.0                      # 当时打分也在
+    from src.event.telemetry import build_records
+    rows = build_records({"event_summary": "e"}, res)
+    dr = [r for r in rows if r["dropped"]][0]
+    assert dr["drop_reason"] and dr["mcap_yi"] == 20.0 and dr["mcap_src"] == "TQ Local"
+
+
+def test_gate_blows_up_but_screen_still_returns_picks(monkeypatch):
+    """估值/门槛是增强不是依赖：整段炸了要出票，不能放弃整轮事件模式。"""
+    res = _mock_screen(monkeypatch, val_raises=RuntimeError("tunnel exploded"))
+    assert len(res["picks"]) == 5
+    assert res["dropped_valuation"] == []
+    assert "RuntimeError" in res["valuation_error"]
+    md = event_context_markdown({"event": {"event_summary": "e"}, "screen": res})
+    assert "估值/市值门槛不可用" in md
+
+
+def test_protagonist_dropped_by_gate_is_not_double_flagged():
+    """主角被门槛剔：只出一行，且不许再写「见个股报告复核」（那报告不存在）。"""
+    scr = {"picks": [{"code": "600000", "name": "甲"}],
+           "dropped_valuation": [{"code": "000504", "name": "南华生物",
+                                  "dropped_reason": "总市值 23 亿 < 门槛 30 亿"}],
+           "prots_missing": [], "prots_dropped": [{"code": "000504", "name": "南华生物"}],
+           "protagonists": [{"code": "000504", "name": "南华生物"}],
+           "valuation_error": "", "boards": [], "deep_dive": {}}
+    md = event_context_markdown({"event": {"event_summary": "e"}, "screen": scr})
+    warns = [l for l in md.splitlines() if l.startswith("⚠️")]
+    assert len(warns) == 1, warns
+    assert "🎯事件主体" in warns[0] and "000504" in warns[0]
+    assert "见个股报告复核" not in md
+    assert "未进 Top" not in md
+
+
+def test_protagonist_outscored_is_told_truthfully():
+    """打分落选的主角：原先写「见个股报告复核」是假话（stock_codes 只取 picks）。"""
+    scr = {"picks": [{"code": "600000", "name": "甲"}],
+           "dropped_valuation": [], "prots_missing": [{"code": "600009", "name": "乙"}],
+           "prots_dropped": [], "protagonists": [{"code": "600009", "name": "乙"}],
+           "valuation_error": "", "boards": [], "deep_dive": {}}
+    md = event_context_markdown({"event": {"event_summary": "e"}, "screen": scr})
+    assert "见个股报告复核" not in md
+    assert "未进 Top-1，本轮不做个股分析" in md
+
+
+def test_ledger_carries_run_id_and_px_anchor(tmp_path, monkeypatch):
+    """重复探测灌水的出口：run_id/事件指纹/现价锚必须在行里。"""
+    from src.event.telemetry import record
+    monkeypatch.setenv("EVENT_TELEMETRY_PATH", str(tmp_path / "p.jsonl"))
+    monkeypatch.setenv("GITHUB_RUN_ID", "51101049458")
+    scr = {"picks": [{"code": "600938", "name": "中国海油",
+                      "val": {"pe_ttm": 10.13, "mcap_yi": 14344.54, "px": 27.4,
+                              "prov": {"pe_ttm": {"src": "TQ Local", "asof": "20261222"},
+                                       "mcap_yi": {"src": "腾讯", "asof": "20261222"}},
+                              "src": "TQ Local+腾讯"}}],
+           "deep_dive": {"tags": {"600938": {"chain": "上游材料设备", "stage_role": "吃矿"}}}}
+    record({"event_summary": "油价", "news": [{"title": "T1"}]}, scr, warn=lambda m: None)
+    r = json.loads((tmp_path / "p.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert r["run_id"] == "gh-51101049458"
+    assert len(r["event_fp"]) == 12 and r["recorded_at"].startswith("20")
+    assert r["px_at_screen"] == 27.4
+    assert r["pe_src"] == "TQ Local" and r["mcap_src"] == "腾讯"   # 字段级来源分开记
+
+
+def _mk_ledger_lines(rows):
+    return "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n"
+
+
+def _mk_db(tmp_path, code, bars):
+    import sqlite3
+    db = tmp_path / "db.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("create table stock_daily (code text, date text, close real)")
+    for d, c in bars:
+        con.execute("insert into stock_daily values (?,?,?)", (code, d, c))
+    con.commit(); con.close()
+    return db
+
+
+def test_calibration_dedupes_repeated_same_event_same_code(tmp_path):
+    """同一事件同一标的被记两次（probe 重试/手动重跑）→ 只算一条，并说出来。"""
+    base = {"run_date": "2026-12-01", "code": "600000", "name": "甲", "dropped": False,
+            "pe_ttm": 15.0, "chain": "中游制造", "event_fp": "abc123def456"}
+    jl = tmp_path / "picks.jsonl"
+    jl.write_text(_mk_ledger_lines([dict(base), dict(base), dict(base)]), encoding="utf-8")
+    db = _mk_db(tmp_path, "600000", [("2026-12-02", 11.0), ("2026-12-03", 12.0),
+                                     ("2026-12-04", 13.0)])
+    out = _run_calibration(tmp_path, ["--jsonl", str(jl), "--db", str(db),
+                                      "--horizon", "1", "--min-total", "1", "--min-n", "1"])
+    assert "已去重 2 条" in out.stdout, out.stdout
+    assert "| 中游制造 | 1 |" in out.stdout      # 灌水被挤掉，n 不是 3
+
+
+def test_calibration_uses_immutable_px_anchor(tmp_path):
+    """现价锚优先：当日 K 线是可变半根，拿它当基准会让事件股后验收益系统性偏高。"""
+    rows = [{"run_date": "2026-12-01", "code": "600000", "name": "甲", "dropped": False,
+             "pe_ttm": 15.0, "chain": "桶A", "event_fp": "fp1", "px_at_screen": 10.0},
+            {"run_date": "2026-12-01", "code": "600001", "name": "乙", "dropped": False,
+             "pe_ttm": 15.0, "chain": "桶B", "event_fp": "fp2"}]
+    jl = tmp_path / "picks.jsonl"
+    jl.write_text(_mk_ledger_lines(rows), encoding="utf-8")
+    bars = [("2026-12-01", 10.5), ("2026-12-02", 11.0), ("2026-12-03", 12.0)]
+    db = tmp_path / "db.sqlite"
+    import sqlite3
+    con = sqlite3.connect(db)
+    con.execute("create table stock_daily (code text, date text, close real)")
+    for code in ("600000", "600001"):               # 两只都要有行情
+        for d, c in bars:
+            con.execute("insert into stock_daily values (?,?,?)", (code, d, c))
+    con.commit(); con.close()
+    out = _run_calibration(tmp_path, ["--jsonl", str(jl), "--db", str(db), "--horizon", "1",
+                                      "--min-total", "1", "--min-n", "1"])
+    assert "现价锚 1 条 / 次根K线 1 条" in out.stdout, out.stdout
+    # 甲（现价锚 10 → 次根收 11）= +10.00%；乙（K线基准 11 → 再根 12）= +9.09%
+    # 同一批行情、两种口径差一个百分点——这就是必须分开计数的原因
+    assert "+10.00" in out.stdout and "+9.09" in out.stdout
+
+
+def test_val_line_cites_only_displayed_fields():
+    """腾讯只贡献 px（现价，卡片不显示）时，卡片那一行不许标双源。"""
+    from src.event.api import _val_line
+    line = _val_line({"val": {
+        "pe_ttm": 10.13, "pb": 1.69, "mcap_yi": 574.69, "float_mcap_yi": 574.69,
+        "px": 48.6, "src": "TQ Local+腾讯", "asof": "20261222",
+        "prov": {"pe_ttm": {"src": "TQ Local", "asof": "20261222"},
+                 "pb": {"src": "TQ Local", "asof": "20261222"},
+                 "mcap_yi": {"src": "TQ Local", "asof": "20261222"},
+                 "px": {"src": "腾讯", "asof": "20261222"}}}})
+    assert "TQ Local" in line and "腾讯" not in line
+    assert "2026-12-22" in line
+    # 混源时要如实标出两个源与各自数据日期
+    mixed = _val_line({"val": {
+        "pe_ttm": 10.30, "mcap_yi": 574.69, "src": "TQ Local+腾讯",
+        "prov": {"pe_ttm": {"src": "腾讯", "asof": "20261222"},
+                 "mcap_yi": {"src": "TQ Local", "asof": "20261219"}}}})
+    assert "TQ Local+腾讯" in mixed and "2026-12-19" in mixed and "2026-12-22" in mixed
+
+
+def test_duplicate_code_within_one_sample_does_not_inflate_n(monkeypatch):
+    """同一次采样里同一只出现两次 → 采样内先取中位，再跨采样聚合。
+
+    真出过的现象：日志打 `600498:72.3(4/3次)`——出现次数比采样次数还多。
+    它污染的是「榜单进出型不稳」判据（n_samples < n_runs 才算进出），
+    以及公示给用户的采样次数可信度。
+    """
+    from src.event import mapping as Mp
+    monkeypatch.setattr(Mp.time, "sleep", lambda s: None)
+    seq = iter([
+        {"picks": [{"code": "600000", "score": 90, "anchor": "主营A"},
+                   {"code": "600000", "score": 60, "anchor": "主营A"},
+                   {"code": "600001", "score": 50, "anchor": "主营B"}]},
+        {"picks": [{"code": "600000", "score": 80, "anchor": "主营A"}]},
+        {"picks": [{"code": "600000", "score": 70, "anchor": "主营A"}]},
+    ])
+    monkeypatch.setattr(Mp, "chat_json", lambda prompt, max_tokens=0: next(seq))
+    cands = [{"code": "600000", "name": "甲", "main_business": "主营A", "boards": ["x"]},
+             {"code": "600001", "name": "乙", "main_business": "主营B", "boards": ["x"]}]
+    picks, _ = Mp.score({"event_summary": "e", "direction": "利好"}, cands,
+                        top=2, warn=lambda m: None)
+    a = [p for p in picks if p["code"] == "600000"][0]
+    assert a["n_samples"] == 3 and a["n_runs"] == 3      # 不再是 4/3
+    assert a["benefit_raw"] == [75.0, 80.0, 70.0]        # 第一次的 90/60 先取中位 75

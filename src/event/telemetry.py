@@ -27,9 +27,29 @@ def telemetry_path() -> str:
     return os.path.join(os.path.dirname(os.path.expanduser(db)) or ".", "event_picks.jsonl")
 
 
+def _run_id() -> str:
+    """同日多轮要分得开：CI 用 GITHUB_RUN_ID，本地退化到时间戳+pid。"""
+    rid = (os.environ.get("GITHUB_RUN_ID") or "").strip()
+    if rid:
+        return f"gh-{rid}"
+    return f"local-{datetime.now().strftime('%Y%m%d%H%M%S')}-{os.getpid()}"
+
+
+def _event_fp(event: dict) -> str:
+    """事件指纹做去重键：盘中 probe 每小时跑，同一事件可能重记（推送失败重试、
+    手动重跑），校准按 (event_fp, code) 取首条才不会把 n 灌水。"""
+    try:
+        from src.event.state import event_fingerprint
+        return event_fingerprint(event or {})[:12]
+    except Exception:  # noqa: BLE001  旁路：退化到校准侧用 日期+摘要 兜底
+        return ""
+
+
 def build_records(event: dict, screen: dict, run_date: str = "") -> List[dict]:
     """picks + 被门槛剔掉的都记（后者 dropped=True），不然只剩幸存者偏差。"""
     run_date = run_date or datetime.now().strftime("%Y-%m-%d")
+    run_id, event_fp = _run_id(), _event_fp(event)
+    recorded_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     tags = ((screen.get("deep_dive") or {}).get("tags") or {})
     ev = event or {}
     rows: List[dict] = []
@@ -37,10 +57,15 @@ def build_records(event: dict, screen: dict, run_date: str = "") -> List[dict]:
         for p in screen.get(key) or []:
             code = str(p.get("code", ""))
             v = p.get("val") or {}
+            prov = v.get("prov") or {}
             comp = p.get("comp") or {}
             tg = tags.get(code) or {}
             rows.append({
                 "run_date": run_date,
+                # 同日多轮/重复探测的溯源与去重键（校准按 (event_fp, code) 取首条）
+                "run_id": run_id,
+                "event_fp": event_fp,
+                "recorded_at": recorded_at,
                 "code": code,
                 "name": p.get("name", ""),
                 "dropped": dropped,
@@ -64,6 +89,11 @@ def build_records(event: dict, screen: dict, run_date: str = "") -> List[dict]:
                 # 当日估值快照（校准就是拿这些数分桶对后验收益）
                 **{k: v.get(k) for k in FIELDS},
                 "val_src": v.get("src", ""),
+                # 字段级来源：两源 PE 口径不同，混桶等于两种估计量取平均
+                "pe_src": (prov.get("pe_ttm") or {}).get("src", ""),
+                "mcap_src": (prov.get("mcap_yi") or {}).get("src", ""),
+                # 选股当时的现价：后验收益的不可变基准锚（当日 K 线会被 UPSERT 改写）
+                "px_at_screen": v.get("px"),
                 "val_missing": bool(p.get("val_missing")),
             })
     return rows

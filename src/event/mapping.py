@@ -570,14 +570,16 @@ def score(event: dict, cands: List[dict], top: int = 5,
     by_code = {c["code"]: c for c in cands}
     # 跨采样归并：同一只股票的分数/证据按出现过的采样聚合
     per_code: dict = {}
-    for r in runs:
+    for ri, r in enumerate(runs):
         for p in (r.get("picks") or []):
             code = str(p.get("code", "")).strip().zfill(6)
             if code not in by_code:
                 continue  # 编造代码剔除（spike 实测触发过，保留此防线）
-            slot = per_code.setdefault(code, {"scores": [], "anchors": [], "meta": None})
+            slot = per_code.setdefault(code, {"scores": {}, "anchors": [], "meta": None})
             try:
-                slot["scores"].append(int(p.get("score", 0) or 0))
+                # 按采样编号分桶：同一次回包里同一只可能重复出现（实测 600498 出现 4/3 次），
+                # 平铺 append 会让 n_samples > n_runs，把「榜单进出型不稳」的判据污染掉
+                slot["scores"].setdefault(ri, []).append(int(p.get("score", 0) or 0))
             except Exception:
                 pass
             slot["anchors"].append(str(p.get("anchor", "") or ""))
@@ -590,7 +592,8 @@ def score(event: dict, cands: List[dict], top: int = 5,
     picks = []
     for code, slot in per_code.items():
         merged = dict(by_code[code])
-        scores = slot["scores"] or [0]
+        # 先采样内取中位（同一次重复行只算一票），再跨采样聚合
+        scores = [median_of(v) for v in slot["scores"].values()] or [0]
         merged.update(slot["meta"])
         merged["benefit_raw"] = scores
         merged["benefit_median"] = median_of(scores)
@@ -718,13 +721,24 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
         raise EventLLMError("事件候选非空但打分结果为空")
 
     # 估值/市值闸（方案借自 WorkBuddy「不买 30 亿以下」+ 估值硬约束）
-    from src.event.valuation import fetch_valuation, apply_to_picks
-    val = fetch_valuation([p["code"] for p in ranked], warn=warn)
-    would_in = {p["code"] for p in ranked[:top]}
-    picks = apply_to_picks(ranked, val, warn=warn)[:top]
-    dropped_val = [
-        {"code": p["code"], "name": p.get("name", ""), "reason": p["dropped_reason"]}
-        for p in ranked if p.get("dropped_reason") and p["code"] in would_in]
+    # 整块包 try：这段是增强不是依赖。api 层对 screen() 的 except 会放弃**整轮**事件模式，
+    # 而 probe 每小时重试且指纹只在推送成功后记 —— 一个非关键增强段的意外会被放大成
+    # 全天事件链路反复重跑（每轮还要重烧 score 的 3 次采样）。
+    val, gate_err = {}, ""
+    try:
+        from src.event.valuation import fetch_valuation, apply_to_picks
+        val = fetch_valuation([p["code"] for p in ranked], warn=warn) or {}
+        would_in = {p["code"] for p in ranked[:top]}
+        picks = apply_to_picks(ranked, val, warn=warn)[:top]
+        # 透传完整 pick 对象（只投影 {code,name,reason} 会把 val/dropped_reason 的键名
+        # 与估值快照一起丢掉：台账里被剔那行变成「不知道为什么剔、当时市值多少也不知道」，
+        # 将来复盘「门槛放到 20 亿会漏掉谁」这条台账就答不上来）
+        dropped_val = [dict(p) for p in ranked
+                       if p.get("dropped_reason") and p["code"] in would_in]
+    except Exception as exc:  # noqa: BLE001
+        gate_err = f"{type(exc).__name__}: {str(exc)[:120]}"
+        warn(f"估值/市值门槛不可用，本轮不做剔除（标的全部保留）: {gate_err}")
+        val, picks, dropped_val = {}, ranked[:top], []
     # 这行是给跨轮复盘用的实证日志，缺字段也不能带崩整条 screen（旁路一律 .get）
     warn("Top%d 合成排序: %s" % (
         len(picks),
@@ -732,9 +746,16 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
                  f"({p.get('n_samples', '?')}/{p.get('n_runs', '?')}次)"
                  for p in picks)))
     picks_by_code = {p["code"] for p in picks}
-    prots_missing = [p for p in prots if p["code"] not in picks_by_code]
+    # 主角没进 Top 要分两种说法：被门槛剔的 ≠ 打分落选的，且两者都不会有个股报告
+    dropped_codes = {p.get("code") for p in dropped_val}
+    prots_missing = [p for p in prots
+                     if p["code"] not in picks_by_code and p["code"] not in dropped_codes]
+    prots_dropped = [p for p in prots if p["code"] in dropped_codes]
     return {"source": src_label, "boards": boards, "picks": picks,
-            "prots_missing": prots_missing, "n_cands": len(cands),
+            "prots_missing": prots_missing, "prots_dropped": prots_dropped,
+            "protagonists": [{"code": p.get("code"), "name": p.get("name")} for p in prots],
+            "valuation_error": gate_err,
+            "n_cands": len(cands),
             "why_these_stocks": why_these,
             "deep_dive": deep_dive(event, picks, warn=warn),
             "valuation": {k: v for k, v in val.items()
