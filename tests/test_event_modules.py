@@ -155,3 +155,50 @@ def test_sort_picks_dedup_is_caller_duty():
     # 去重发生在 score()（按码见一次留一次），sort_picks 本身不去重——这里只钉语义
     picks = [{"code": "A", "score": 1, "direction": "利好"}]
     assert len(sort_picks(picks)) == 1
+
+
+# ---------- api（Phase 3） ----------
+from src.event.api import event_context_markdown, save_event_context  # noqa: E402
+
+
+def _fake_ctx():
+    return {
+        "event": {"event_summary": "揖斐电产能售罄", "category": "产品", "direction": "利好",
+                  "priced_tier": "未定价", "tradeability": 85,
+                  "why_beneficiary": "载板需求验证", "why_victim": ""},
+        "screen": {"source": "TDX快照", "boards": ["PCB概念"],
+                   "n_cands": 60,
+                   "picks": [
+                       {"code": "002938", "name": "鹏鼎控股", "score": 95,
+                        "direction": "利好", "link_type": "核心受益",
+                        "logic": "主营含'IC封装基板'", "boards": ["PCB概念"],
+                        "event_role": "事件主体"},
+                       {"code": "002916", "name": "深南电路", "score": 90,
+                        "direction": "利好", "link_type": "核心受益",
+                        "logic": "主营含'封装基板'", "boards": ["PCB概念"]},
+                   ],
+                   "prots_missing": [{"code": "300265", "name": "通光线缆"}]},
+    }
+
+
+def test_event_context_markdown_structure():
+    md = event_context_markdown(_fake_ctx())
+    assert md.startswith("# 🎯 事件驱动选股")
+    assert "揖斐电产能售罄" in md
+    assert "🎯事件主体" in md
+    assert "鹏鼎控股（002938）" in md
+    assert "关联 95" in md
+    assert "未进 Top" in md          # prots_missing 警示
+    assert "受益逻辑" in md and "受损逻辑" not in md
+
+
+def test_save_event_context(tmp_path):
+    import json, os
+    path = save_event_context(_fake_ctx(), str(tmp_path))
+    assert os.path.exists(path) and "event_context_" in path
+    body = open(path, encoding="utf-8").read()
+    assert "事件驱动选股" in body and "原始 JSON" in body
+    j = body.split("```json")[1].split("```")[0]
+    d = json.loads(j)
+    assert d["event"]["event_summary"] == "揖斐电产能售罄"
+    assert d["picks"][0]["code"] == "002938"

@@ -428,6 +428,23 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
 
     parser.add_argument(
+        '--event-screen',
+        action='store_true',
+        help='事件驱动模式：从电报流挑突发事件，自动选关联度最高的 A股 TOP-N 并分析（覆盖 --stocks/STOCK_LIST）'
+    )
+    parser.add_argument(
+        '--event-hours',
+        type=int,
+        default=6,
+        help='事件模式：电报流回看小时数（默认 6）'
+    )
+    parser.add_argument(
+        '--event-top',
+        type=int,
+        default=5,
+        help='事件模式：取关联度前 N 只股票（默认 5）'
+    )
+    parser.add_argument(
         '--portfolio',
         type=str.lower,
         choices=('futu', 'ibkr'),
@@ -1154,6 +1171,29 @@ def run_full_analysis(
     （指数目标用于推导 market=cn 与能力矩阵）。
     ``refresh_watchlist=False`` 仅用于已原子认领的定时快照，避免认领后再次热更新。
     """
+    # Phase 3 事件驱动模式（docs/event-driven-plan.md）：先选股再分析，
+    # 结果覆盖 --stocks/STOCK_LIST，走同一条管线（继承补跑/推送/artifact）。
+    # 失败或无事件时 warn 并回退常规清单——事件模式是增强不是依赖。
+    event_ctx = None
+    if getattr(args, 'event_screen', False):
+        from src.event.api import run_event_screen, save_event_context
+        event_ctx = run_event_screen(
+            hours=getattr(args, 'event_hours', 6),
+            top=getattr(args, 'event_top', 5),
+            warn=lambda m: logger.info("[event] %s", m),
+        )
+        if event_ctx:
+            stock_codes = [p['code'] for p in event_ctx['screen']['picks']]
+            analysis_targets = None
+            try:
+                ctx_path = save_event_context(event_ctx, 'reports')
+                logger.info("[event] 事件上下文已存档: %s", ctx_path)
+            except Exception as exc:  # 存档失败不影响分析
+                logger.warning("[event] 事件上下文存档失败: %s", exc)
+            logger.info("[event] 事件选股覆盖股票清单: %s", ','.join(stock_codes))
+        else:
+            logger.warning("[event] 事件选股无结果，回退 --stocks/STOCK_LIST 常规清单")
+
     # Capture the entry-level stock list for the run-marker scope: the local
     # ``stock_codes`` variable is later replaced by the trading-day filter and
     # Futu positions, so it must never feed the dedup decision (the marker
@@ -1258,11 +1298,15 @@ def run_full_analysis(
             config.single_stock_notify = True
 
         # Issue #190: 个股与大盘复盘合并推送
+        # 事件模式强制合并：事件块作为推送头部与个股报告合成一次推送（不炸两次推送）
         merge_notification = (
-            getattr(config, 'merge_email_notification', False)
-            and config.market_review_enabled
-            and not getattr(args, 'no_market_review', False)
-            and not config.single_stock_notify
+            (
+                getattr(config, 'merge_email_notification', False)
+                and config.market_review_enabled
+                and not getattr(args, 'no_market_review', False)
+                and not config.single_stock_notify
+            )
+            or (event_ctx is not None and not config.single_stock_notify)
         )
 
         # 创建调度器
@@ -1535,6 +1579,9 @@ def run_full_analysis(
         # Issue #190: 合并推送（个股+大盘复盘）
         if merge_notification and (results or market_report) and not args.no_notify:
             parts = []
+            if event_ctx is not None:
+                from src.event.api import event_context_markdown
+                parts.append(event_context_markdown(event_ctx))
             if market_report:
                 parts.append(f"# 📈 大盘复盘\n\n{market_report}")
             if results:

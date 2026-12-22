@@ -17,6 +17,7 @@ on:
           - full          # 完整分析（股票+大盘）
           - market-only   # 仅大盘复盘
           - stocks-only   # 仅股票分析
+          - event        # 事件驱动选股（电报挑事件→TOP-N 关联股→完整分析）
       force_run:
         description: '强制运行（跳过交易日检查）'
         required: false
@@ -631,6 +632,8 @@ jobs:
             python main.py --market-review $FORCE_RUN_ARG
           elif [ "$MODE" = "stocks-only" ]; then
             python main.py --no-market-review $FORCE_RUN_ARG
+          elif [ "$MODE" = "event" ]; then
+            python main.py --event-screen --no-market-review $FORCE_RUN_ARG
           else
             python main.py $FORCE_RUN_ARG
           fi
@@ -658,10 +661,17 @@ jobs:
           FAILED_CODES=$(sed -n 's/.*\[\([A-Za-z0-9._]*\)\] Analysis unsuccessful:.*/\1/p' "$THIS_RUN_LOG" \
             | tr '[:lower:]' '[:upper:]' | sort -u)
 
-          # 只重跑本次 STOCK_LIST 里的代码，并把日志里归一化成大写的代码换回原写法
+          # 只重跑本次清单里的代码，并把日志里归一化成大写的代码换回原写法
+          # 事件模式的有效清单由运行时决定（不在 STOCK_LIST），从本轮日志 Stock list: 行取
+          if [ "$MODE" = "event" ]; then
+            RUN_STOCKS=$(grep -m1 "Stock list:" "$THIS_RUN_LOG" \
+              | sed 's/.*Stock list: //' | tr -d ' ')
+          else
+            RUN_STOCKS="$STOCK_LIST"
+          fi
           RETRY=""
           OLD_IFS="$IFS"; IFS=','
-          for want in $STOCK_LIST; do
+          for want in $RUN_STOCKS; do
             want_upper=$(printf '%s' "$want" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]')
             if printf '%s\n' "$FAILED_CODES" | grep -qx "$want_upper"; then
               RETRY="${RETRY:+$RETRY,}$want"
