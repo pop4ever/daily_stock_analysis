@@ -1183,24 +1183,30 @@ def run_full_analysis(
     event_fp = None
     _event_fp_marked = [False]
     if getattr(args, 'event_screen', False):
-        from src.event.api import run_event_screen, save_event_context
+        from src.event.api import save_event_context
         from src.event.state import event_fingerprint, is_pushed
-        event_ctx = run_event_screen(
-            hours=getattr(args, 'event_hours', 6),
-            top=getattr(args, 'event_top', 5),
-            warn=lambda m: logger.info("[event] %s", m),
-        )
+        _warn = lambda m: logger.info("[event] %s", m)  # noqa: E731
         if getattr(args, 'event_probe', False):
-            # 自动探测（盘中定时）：无事件 / 事件已推送过 → 静默退出。
-            # 手动 event 模式无事件要回退常规清单，probe 模式不推（否则每小时灌一份 watchlist）。
+            # 自动探测（盘中定时）：跳过已推送指纹、往后翻排名，找到新事件才分析。
+            # 无事件 → 静默退出（不推 watchlist，否则每小时灌一份常规清单）。
+            from src.event.api import run_event_probe
+            event_ctx = run_event_probe(
+                hours=getattr(args, 'event_hours', 6),
+                top=getattr(args, 'event_top', 5),
+                warn=_warn, is_pushed=is_pushed,
+            )
             if not event_ctx:
-                logger.info("[event] probe: 无可交易事件，静默退出")
+                logger.info("[event] probe: 无可交易新事件，静默退出")
                 return True
             event_fp = event_fingerprint(event_ctx['event'])
-            if is_pushed(event_fp):
-                logger.info("[event] probe: 事件已推送过 (%s)，静默退出", event_fp)
-                return True
             logger.info("[event] probe: 新事件 (%s)，进入分析", event_fp)
+        else:
+            from src.event.api import run_event_screen
+            event_ctx = run_event_screen(
+                hours=getattr(args, 'event_hours', 6),
+                top=getattr(args, 'event_top', 5),
+                warn=_warn,
+            )
         if event_ctx:
             event_fp = event_fp or event_fingerprint(event_ctx['event'])
             stock_codes = [p['code'] for p in event_ctx['screen']['picks']]
@@ -1661,7 +1667,7 @@ def run_full_analysis(
                         logger.info("Sent merged notification (stocks + market review)")
                         if event_fp:
                             from src.event.state import mark_pushed
-                            mark_pushed(event_fp)
+                            mark_pushed(event_ctx['event'])
                             logger.info("[event] 已记录推送指纹: %s", event_fp)
                             _event_fp_marked[0] = True
                     else:
@@ -1674,7 +1680,7 @@ def run_full_analysis(
                 and not getattr(args, 'dry_run', False)
                 and (results or market_report)):
             from src.event.state import mark_pushed
-            mark_pushed(event_fp)
+            mark_pushed(event_ctx['event'])
             logger.info("[event] 已记录推送指纹（兜底路径）: %s", event_fp)
 
         # 输出摘要

@@ -255,3 +255,79 @@ def test_state_mark_and_ttl(tmp_path, monkeypatch):
 
 def test_state_missing_file_is_empty(tmp_path):
     assert is_pushed("nope", str(tmp_path / "missing.json")) is False
+
+
+def test_run_event_probe_skips_pushed_rank(monkeypatch):
+    """排名 1 已推送过 → 翻到排名 2；映射只对未推过的事件做。"""
+    import src.event.api as api
+    from src.event.state import event_fingerprint
+
+    calls = {"adjudicate": [], "screen": []}
+
+    def fake_fetch(hours, warn):
+        return [{"time": "2026-12-22 10:00", "sources": ["财联社"],
+                 "title": "x", "content": "y"}]
+
+    def fake_adjudicate(news, rank=1, excludes=None):
+        calls["adjudicate"].append((rank, list(excludes or [])))
+        return {"event_summary": f"事件{rank}", "news_items": []}
+
+    def fake_screen(event, top=5, min_cands=8, warn=print):
+        calls["screen"].append(event["event_summary"])
+        return {"picks": [{"code": "000001", "name": "平安银行", "score": 80,
+                           "logic": "x", "direction": "利好", "link_type": "直接受益"}],
+                "source": "TDX", "boards": [], "n_cands": 10}
+
+    monkeypatch.setattr(api, "fetch_news", fake_fetch)
+    monkeypatch.setattr(api, "adjudicate", fake_adjudicate)
+    monkeypatch.setattr(api, "mapping_screen", fake_screen)
+
+    pushed_summaries = {"事件1"}
+    ctx = api.run_event_probe(
+        hours=6, top=5,
+        is_pushed=lambda ev: ev.get("event_summary") in pushed_summaries,
+        warn=lambda m: None)
+    assert ctx is not None and ctx["event"]["event_summary"] == "事件2"
+    assert calls["adjudicate"][0] == (1, [])
+    assert calls["adjudicate"][1][0] == 2
+    assert "事件1" in calls["adjudicate"][1][1]      # 已排名 1 进排除列表
+    assert calls["screen"] == ["事件2"]             # 已推过的没做映射打分
+
+
+def test_run_event_probe_all_pushed_returns_none(monkeypatch):
+    import src.event.api as api
+    from src.event.state import event_fingerprint
+
+    def fake_fetch(hours, warn):
+        return [{"time": "t", "sources": ["s"], "title": "t", "content": "c"}]
+
+    monkeypatch.setattr(api, "fetch_news", fake_fetch)
+    monkeypatch.setattr(api, "adjudicate",
+                        lambda news, rank=1, excludes=None: {"event_summary": f"事件{rank}"})
+    monkeypatch.setattr(api, "mapping_screen", lambda *a, **k: {"picks": [{"code": "1"}]})
+    ctx = api.run_event_probe(hours=6, top=5, max_ranks=2,
+                              is_pushed=lambda ev: True, warn=lambda m: None)
+    assert ctx is None
+
+
+def test_state_fuzzy_dedup_title_and_summary(tmp_path):
+    """同一事件两次裁决措辞不同 → 仍判已推送（靠标题交集 / 摘要相似度）。"""
+    p = tmp_path / "state.json"
+    ev1 = {"event_summary": "美国国会通过收紧对华AI芯片出口管制法案，导致英伟达、AMD等美股芯片股盘前大跌",
+           "news_items": [{"title": "盘前期权异动：英伟达盘前下跌5.2%，现最高成交额的看跌期权涨跌幅为+860%"},
+                          {"title": "盘前期权异动：闪迪盘前下跌5.8%"}]}
+    ev2 = {"event_summary": "美国国会通过收紧对华AI芯片出口管制法案，导致美股半导体板块盘前大跌，英伟达、AMD等跌超5%",
+           "news_items": [{"title": "盘前期权异动：英伟达盘前下跌5.2%，现最高成交额的看跌期权涨跌幅为+860%"},
+                          {"title": "阿斯麦美股盘前跌超5%"}]}
+    # 同一事件但被引的首条新闻换了 → 指纹不同，靠摘要相似度(0.66)兜底
+    ev2b = {"event_summary": "美国国会通过收紧对华AI芯片出口管制法案，导致美股半导体板块盘前大跌，英伟达、AMD等跌超5%",
+            "news_items": [{"title": "阿斯麦美股盘前跌超5%"}]}
+    ev3 = {"event_summary": "源杰科技收到约24.6亿元大功率激光器芯片订单",
+           "news_items": [{"title": "源杰科技：收到约24.6亿元大功率激光器芯片订单"}]}
+    assert event_fingerprint(ev1) != event_fingerprint(ev2b)  # 首条标题不同 → 指纹不同
+    assert is_pushed(ev1, str(p)) is False
+    mark_pushed(ev1, str(p))
+    assert is_pushed(ev1, str(p)) is True
+    assert is_pushed(ev2, str(p)) is True     # 首条标题相同 → 指纹命中
+    assert is_pushed(ev2b, str(p)) is True    # 标题换了 → 摘要相似度 0.66 兜底
+    assert is_pushed(ev3, str(p)) is False    # 别的事件不受影响

@@ -41,6 +41,49 @@ def run_event_screen(hours: int = 6, top: int = 5, rank: int = 1,
     return {"event": event, "screen": res}
 
 
+def run_event_probe(hours: int = 6, top: int = 5, max_ranks: int = 3,
+                    min_cands: int = 8,
+                    warn: Callable[[str], None] = print,
+                    is_pushed: Optional[Callable[[dict], bool]] = None) -> Optional[dict]:
+    """自动探测（盘中定时）：按排名依次裁决，**跳过已推送指纹**，命中新事件才映射打分。
+
+    与 run_event_screen 的区别：后者取排名 1 的事件（手动触发用），这里会往后翻——
+    排名 1 若已推过（同一事件在 6h 窗口内持续被看到），必须看到排名 2/3 的新事件，
+    否则盘中监听到的新消息永远轮不上。映射打分（~60s）只对未推送过的事件做。
+    """
+    from .state import event_fingerprint
+
+    news = fetch_news(hours, warn)
+    if not news:
+        warn("无可用新闻流，事件模式放弃")
+        return None
+    excludes: list = []
+    for rank in range(1, max_ranks + 1):
+        try:
+            event = adjudicate(news, rank, excludes)
+        except Exception as e:  # noqa: BLE001
+            warn(f"事件裁决失败: {type(e).__name__}: {e}")
+            return None
+        fp = event_fingerprint(event)
+        if is_pushed is not None and is_pushed(event):
+            warn(f"候选#{rank} 已推送过 ({fp})，看下一个")
+            excludes.append(event["event_summary"])
+            continue
+        try:
+            res = mapping_screen(event, top=top, min_cands=min_cands, warn=warn)
+        except Exception as e:  # noqa: BLE001
+            raw = str(getattr(e, "raw", "") or "")[:400]
+            warn(f"事件映射失败: {type(e).__name__}: {e}"
+                 + (f" | raw: {raw}" if raw else ""))
+            return None
+        if not res.get("picks"):
+            warn("事件选股结果为空，放弃事件模式")
+            return None
+        return {"event": event, "screen": res}
+    warn(f"候选事件（前 {max_ranks} 个）均已推送过，无新事件")
+    return None
+
+
 def event_context_markdown(ctx: dict) -> str:
     """「事件驱动」报告块（推送头部 / artifact 存档共用）。
 
