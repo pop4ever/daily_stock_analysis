@@ -562,3 +562,49 @@ DATABASE_PATH=~/dsa-data/stock_analysis.db ~/dsa-venv/bin/python scripts/event_p
 加遥测时，已有的一条 API 测试把假样本写进了真实台账路径（`data/event_picks.jsonl`，
 幸而 `/data/` 在 gitignore 里）。已加 autouse fixture 把 `EVENT_TELEMETRY_PATH` 指到 tmp——
 **测试污染真实证据台账比测试失败更糟**：假样本混进后验表，结论会静默错掉。49 单测全过。
+
+## 台账 schema 与校准口径（2026-12-23，两份云端评审后定稿）
+
+台账 `event_picks.jsonl` 每行除了股票/打分/估值，还必须有以下四组字段——它们各自
+对应一份评审咬出的失效路径，删掉任何一组都会让几周后的结论失去依据：
+
+| 字段 | 为什么必须有 |
+|---|---|
+| `run_id` `recorded_at` | 同一天多轮（盘中 probe 每小时 + 手动重跑）要分得开、可排序 |
+| `event_fp` | 去重键。校准按 `(event_fp, code)` 取首条——同一事件同一标的重复入册不是独立样本，留着就是把 n 灌水 |
+| `px_at_screen` | 后验收益的**不可变基准锚**。当日日 K 是 `save_daily_data` 的 (code,date) UPSERT，盘中跑写进去的是未收盘半根、同日再抓还会被改写 |
+| `pe_src` `mcap_src` | 字段级来源。两源 PE 口径不同（TQ `StaticPE_TTM` vs 腾讯 `PE_TTM` 报告期基准不同；TQ `DynaPE` 等于腾讯**静**PE），记录级标注会让 TQ 回 null 的标的静默换口径 |
+
+校准脚本的三条硬规则（`scripts/event_pe_calibration.py`）：
+
+1. 基准优先 `px_at_screen`；没有才退回「run_date **之后**第一根 close」。
+   两种口径**分开计数并打印**，混合时不许跨行比大小。
+2. 重复 `(event_fp, code)` 去重并播报「已去重 N 条」。
+3. 每格 <`--min-n`（默认 10）不参与定线；可判定总数 <`--min-total`（默认 30）
+   直接输出「PE 阈值保持关闭」。坏行计数并播报。**读不到库/台账 → 非零退出。**
+
+渲染层的事实性约束：卡片「估值」行只标**这一行真显示了的字段**的来源；
+被门槛剔掉的事件主体只出一行（带 `🎯事件主体`），不再写「见个股报告复核」
+——`stock_codes` 只取 picks，落选主角根本没有个股报告。
+
+## 已知风险，本轮**没修**（附推荐修法，别再当新问题查）
+
+1. **ssh 隧道三方共管**：`scripts/sync_tdx_concepts.py`（launchd 17:00，finally 无条件关）、
+   `src/event/valuation.py`（起而不关）、`src/event/mapping.py`（`lsof -ti tcp:18709` 逐个 kill）
+   共用 18709，前两者还共用 `/tmp/tdx_concept_tunnel_ctl`。已实证的互杀路径：
+   valuation 起的无保活 master 在 win11 睡眠后成 TCP 半开僵尸 → 占着端口让次日 17:00
+   的 sync `ssh -M` 直接失败（sync 无杀僵尸逻辑）；探测超时 ≠ 进程死亡，
+   mapping 的 `lsof` kill 有可能杀掉 sync 正在用的健康 master。
+   **正解**：launchd 常驻 `com.homelab.tdx-tunnel`（`KeepAlive` + `ServerAlive`），
+   三个消费端退化为「只探测本地端口、谁都不起不杀不关」，并把重复的
+   `_tdx_rpc`/`fetch_tdx` 抽成 `src/event/tdx_client.py`。本轮只补了 ServerAlive 与
+   首败短路（止血，未拆雷）。
+2. **`screen()` 没有 wall-clock 预算**：估值段最坏 ~200s 不是问题（60min job 的 5%），
+   真正能超穿 job 上限的是 LLM 段——`coarse_filter` 理论最坏 3 轮 × 11 批 × 480s。
+   现在唯一兜底是 `timeout-minutes`，而 job 被杀意味着台账不落、marker 不写。
+   应给 `screen()` 加总预算（如 20min），超了带现有结果降级返回。
+3. **补位深度**：门槛候补只多取 `top+3`，前 8 名里剔 4 只以上就凑不满 5 只。
+   已在口径说明里承认，未加深。
+4. **akshare/EM 盘中是否写当日实时 bar** 未抓现行（凌晨闭市测不了）。
+   影响的是「无 `px_at_screen` 的老样本」；新样本一律有锚，不受影响。
+   开盘后跑一次 probe + `sqlite3` 查当日行即可定案。
