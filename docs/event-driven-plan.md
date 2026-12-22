@@ -142,3 +142,63 @@
 
 - `timed_call(fn, kwargs={...})` 会把 `kwargs` 当成一个叫 kwargs 的业务参数传给 akshare（应为 `**{...}`）。
 - `--event-rank N` 单独用不产生不同样本（强势事件永远第一），必须配 `--exclude` 显式排除。
+
+## 8. 数据源定案（2026-12-22 晚，取代 v0.1 的映射源结论）
+
+### 8.1 东财为什么是死的（定案，有外部证据交叉验证）
+
+**push2 行情族对我们家网出口 IP 的程序化限流封禁**，不是网络故障、不是 UA 问题、不是 DNS 问题：
+
+- 范围：push2 / push2his / push2delay / push2ex 及全部编号镜像（`nn.push2.*`）的 `/api/qt/*` —— 同 IP 根路径回 404（主机活着、TLS 正常），API 路径 Empty reply（服务端掐连接）。东财其它子域不受限（实测 datacenter-web 200、np-listapi 200、quote/www 200）—— 东财各子域走不同 WAF。
+- 外部证据一：akshare 官方 2026-10-30 起 `akshare/utils/http.py` 专门识别 `Push2RateLimitError`，源码注释原话「翻页约 5 页即被封，首次约 5 分钟恢复；反复触发后可能需要 40 分钟以上；**等待期间不要重复调用，否则会延长限流**」；changelog 把 97 个 push2 系接口标记为 `eastmoney_push2` 受限组。
+- 外部证据二：社区实测（a-stock-data #36、akshare #6986/#7024/#7076）：IP 级封禁长达 20+ 小时；换 IP 短暂恢复后再封；家网多设备（mini/p7550）同封印证是 IP 级。
+- 触发源：DSA 每日 18:00 的 watchlist 拉数 + 本 project 一天内的反复探针重试（**我的重试在延长封禁，已停手**）。
+- 我们的 akshare 1.19.5 是旧版：无 curl_cffi 浏览器 TLS 指纹、无 fail-fast，被限流后只会无效重试加剧封禁。→ 运维项 O1。
+
+**对 DSA 生产的影响（不在本计划内修，但必须记录）**：A股日线主源 `stock_zh_a_hist` 走 push2his，一直被封。目前靠 data_provider 的多源回落（baostock/腾讯/新浪）静默兜底，行情仍在出。pytdx 公共行情服务器实测 6 台全部不可达（5 连不上 + 1 协议异常），这条路从家网也是死的。
+
+### 8.2 通达信 TQ Local（AM02）实测结论——可用，且是唯一活着的通达信通道
+
+形态（今天全部实测过）：AM02（win11, 192.168.1.55）跑通达信客户端 `C:\new_tdx64\TdxW.exe`，
+其内嵌 HTTP JSON-RPC 服务 `http://127.0.0.1:17709/`（仅绑 127.0.0.1；mini 直连 192.168.1.55:17709 不可达）。
+WorkBuddy 的 Local Skill `~/.workbuddy/skills/tdx-tq-local/SKILL.md`（v1.0.12, 106KB）是它的接口文档。
+
+| 能力 | 实测 |
+|---|---|
+| `get_sector_list(list_type=1)` | **587 个板块**：概念 ~475（8804xx-8809xx）+ 行业 ~140（881xxx）+ 地域 32 + 趋势类；细分度正是要的（第三代半导体/存储芯片/算力租赁/华为算力/固态电池/人形机器人/AI眼镜…），**完爆新浪 172 个概念** |
+| `get_stock_list_in_sector(block_code)` | 按名称/按代码均可，带成分股名称；「低空经济」509 只（通达信口径偏宽，正合适——**召回优先，精度交给打分器**） |
+| 本地 vipdoc | 全市场日线 9205 个文件 + 1 分钟线（11-10 探针报告），`get_market_data/get_market_snapshot` 可用（5 档快照 26 字段）——**未来 Phase 4 盘中监听的行情源也在这** |
+| 依赖 | TdxW.exe 必须运行且登录；AM02 重启后它不会自启（需 schtasks，同 WorkBuddy 先例） |
+
+### 8.3 概念映射三层架构（取代 v0.1 的「概念板块做物理收敛」）
+
+```
+L1 主力：TDX 板块快照（AM02, 每日同步一次到 mini 本地 JSON）
+    587 板块 + 全部成分 → data/concept_map.json（带 fetched_at，stale>7 天告警）
+    管线运行时只读本地文件 —— AM02 休眠/离线不挡分析
+L2 备用：新浪概念（172 个, akshare 直连，本机可达）—— L1 快照过期且同步失败时
+L3 兜底：LLM 提名 + 同花顺主营接地（Phase 0 已验证：45/45 接地成功，Top5 相关性 4/5、3/5、5/5）
+```
+
+配套管线改造（对 Phase 1/2 的修正）：
+- 板块菜单 = TDX 587 板块全名（LLM 真实菜单，杜绝编造），命中后 `get_stock_list_in_sector` 取成分；
+- **事件主体强制入选**（Phase 0 发现 3：板块路径漏掉海博思创）：段 2 先用 `get_match_stkinfo`（17709 有此接口，按关键词模糊匹配股票）把新闻点名的公司定位出来，进候选池并标注「事件主体」；
+- 排序器不变：真实主营 + 事件打分，score=关联强度、direction=利好/利空 分开。
+
+### 8.4 落地步骤（每步独立验收）
+
+| # | 任务 | 验收门 |
+|---|---|---|
+| S1 | mini↔AM02 隧道：`ssh -f -N -L 18709:127.0.0.1:17709 win11`（media_server.py 先例）或 lan-fwd 常驻 | mini 上 curl 127.0.0.1:18709 发 `get_sector_list` 拿到 587 |
+| S2 | 同步脚本 `scripts/sync_tdx_concepts.py`：拉 587 板块+成分 → `data/concept_map.json` | JSON 覆盖全部概念板块；半导体/芯片/储能命中 ≥10 板块 |
+| S3 | spike 原型接 L1：菜单与成分改读 concept_map.json，重跑 Phase 0 三样本 | 同等或更好相关性；事件主体（海博思创类）被强制入选 |
+| S4 | 定时同步：launchd 每天 17:00（赶在 18:00 分析前），失败 ntfy 告警 | 连续 3 天快照新鲜 |
+| S5 | AM02 可用性：TdxW 开机自启（schtasks）+ 管理员确认 | AM02 重启后隧道探活通过 —— **需用户拍板才动 AM02** |
+
+### 8.5 待拍板（D4/D5）
+
+- **D4**：AM02 加 TdxW 开机自启（schtasks，需这台机器保持开机+可自动登录或计划任务不用登录跑）？还是接受"AM02 可用性尽力而为，L2/L3 兜底"？
+- **D5**（运维项，不阻塞本计划）：
+  - O1 升级 akshare ≥1.20.37（curl_cffi 指纹 + Push2RateLimitError fail-fast）——注意 DSA runner venv 与上游 CI 兼容；
+  - O2 东财封禁冷却：即日起所有探针/脚本停止访问 push2 族，观察自然解封（≥40 分钟～20 小时）；
+  - O3 文档记录：push2 系在本部署永久视为「受限源」，任何新功能不得依赖。
