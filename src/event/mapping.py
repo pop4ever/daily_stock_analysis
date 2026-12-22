@@ -431,14 +431,15 @@ SCORE_PROMPT = """事件：{event_summary}（{direction}，{category}，priced_t
 
 标注「事件主体」的公司是新闻点名的当事人，天然核心关联，但方向仍要单独判。
 {direction_note}
-硬要求：logic 必须引用主营原文里的词；引用不出来，分数不得高于 29。
+硬要求：logic 必须引用主营原文里的词（≤40字，别展开长文）；引用不出来，分数不得高于 29。
 不用涨跌幅/估值/技术指标（本阶段它们不是判据）。
 
-只输出 JSON：
+只输出 JSON（**只输出你判断关联分最高的前 20 只**，其余不要输出——宁精勿全，
+输出过长会被截断导致整包作废）：
 {{"picks":[{{"code":"600519","score":72,"direction":"利好|利空|中性",
 "link_type":"核心受益|直接受益|细分沾边|概念蹭边|直接受损",
-"logic":"引用主营原文的传导路径"}}]}}
-全部候选都要评，按 score 降序。"""
+"logic":"引用主营原文的传导路径（≤40字）"}}]}}
+按 score 降序。"""
 
 
 def score(event: dict, cands: List[dict], top: int = 5,
@@ -468,16 +469,28 @@ def score(event: dict, cands: List[dict], top: int = 5,
                           "竞争受损、份额被抢、替代逻辑被破坏都是利空，即使高度相关——"
                           "「A 厂商拿到巨额订单」对 A 的竞争对手是利空，不得记作受益。")
 
-    out = chat_json(SCORE_PROMPT.format(
+    prompt = SCORE_PROMPT.format(
         event_summary=event["event_summary"], direction=event.get("direction", ""),
         category=event.get("category", ""), priced_tier=event.get("priced_tier", ""),
         narrative=_event_narrative(event), cand_lines="\n".join(lines),
-        direction_note=direction_note), max_tokens=4000)
-
+        direction_note=direction_note)
+    # 失败重试一次（2026-12-22 runner 实跑：60 候选全量评曾把回包顶爆；
+    # 改 Top20+compact 后仍保留一次重试，截断/格式漂移有随机性）
+    out = None
+    for attempt in (1, 2):
+        try:
+            out = chat_json(prompt, max_tokens=4000)
+            if isinstance(out.get("picks"), list) and out["picks"]:
+                break
+            raise EventLLMError(
+                "打分回包缺 picks（疑似截断或格式漂移）",
+                raw=json.dumps(out, ensure_ascii=False)[:1200])
+        except EventLLMError:
+            if attempt == 2:
+                raise
+            warn("打分第 1 次回包异常，重试一次")
+            time.sleep(2)
     picks_raw = out.get("picks")
-    if not isinstance(picks_raw, list) or not picks_raw:
-        raise EventLLMError("打分回包缺 picks（疑似截断或格式漂移，raw 见附件）",
-                            raw=json.dumps(out, ensure_ascii=False)[:1200])
     by_code = {c["code"]: c for c in cands}
     picks, seen = [], set()
     for p in (out.get("picks") or []):

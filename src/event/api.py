@@ -31,7 +31,9 @@ def run_event_screen(hours: int = 6, top: int = 5, rank: int = 1,
     try:
         res = mapping_screen(event, top=top, min_cands=min_cands, warn=warn)
     except Exception as e:  # noqa: BLE001
-        warn(f"事件映射失败: {type(e).__name__}: {e}")
+        raw = str(getattr(e, "raw", "") or "")[:400]
+        warn(f"事件映射失败: {type(e).__name__}: {e}"
+             + (f" | raw: {raw}" if raw else ""))
         return None
     if not res.get("picks"):
         warn("事件选股结果为空，放弃事件模式")
