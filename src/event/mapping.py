@@ -436,9 +436,13 @@ SCORE_PROMPT = """事件：{event_summary}（{direction}，{category}，priced_t
 
 只输出 JSON（**只输出你判断关联分最高的前 20 只**，其余不要输出——宁精勿全，
 输出过长会被截断导致整包作废）：
-{{"picks":[{{"code":"600519","score":72,"direction":"利好|利空|中性",
+{{"why_these_stocks":"为什么是这几只（≤180字，三段：①事件→哪个环节→谁收钱/谁受损的
+传导链；②这几只的共同主营特征（引用主营原文用词）；③同板块里主营不沾边因而落选的
+是哪类公司，点名 1-2 个代表）",
+"picks":[{{"code":"600519","score":72,"direction":"利好|利空|中性",
 "link_type":"核心受益|直接受益|细分沾边|概念蹭边|直接受损",
-"logic":"引用主营原文的传导路径（≤40字）"}}]}}
+"logic":"引用主营原文的传导路径（≤40字）",
+"rank_note":"凭什么都比下一只高（≤24字，说差异点，别重复 logic）"}}]}}
 按 score 降序。"""
 
 
@@ -504,11 +508,13 @@ def score(event: dict, cands: List[dict], top: int = 5,
         merged.update({"score": int(p.get("score", 0) or 0),
                        "direction": p.get("direction", "中性"),
                        "link_type": p.get("link_type", ""),
-                       "logic": p.get("logic", "")})
+                       "logic": p.get("logic", ""),
+                       "rank_note": str(p.get("rank_note", "") or "")[:80]})
         if "事件主体" in merged["boards"]:
             merged["event_role"] = "事件主体"
         picks.append(merged)
-    return sort_picks(picks)[:top]
+    why = str(out.get("why_these_stocks", "") or "")[:600]
+    return sort_picks(picks)[:top], why
 
 
 def sort_picks(picks: List[dict]) -> List[dict]:
@@ -554,10 +560,11 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
     if misses > 15:
         warn(f"主营补拉 {misses} 次（THS 逐只 HTTP，正常范围）")
 
-    picks = score(event, cands, top=top, warn=warn)
+    picks, why_these = score(event, cands, top=top, warn=warn)
     if not picks and cands:
         raise EventLLMError("事件候选非空但打分结果为空")
     picks_by_code = {p["code"] for p in picks}
     prots_missing = [p for p in prots if p["code"] not in picks_by_code]
     return {"source": src_label, "boards": boards, "picks": picks,
-            "prots_missing": prots_missing, "n_cands": len(cands)}
+            "prots_missing": prots_missing, "n_cands": len(cands),
+            "why_these_stocks": why_these}

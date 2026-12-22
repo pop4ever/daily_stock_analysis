@@ -402,3 +402,48 @@ def test_pick_news_items_digest_line_is_not_reactive():
     ]
     got = _pick_news_items(news, [1, 2], "美出口管制新规拖累AI硬件股")
     assert [n["sources"][0] for n in got] == ["财联社"]
+
+
+def test_news_link_line_multi_source_and_search_fallback():
+    """多源各一条原文链接；财联社这类无链接字段的源给检索兜底并标明是搜索。"""
+    from src.event.api import _news_link_line
+
+    md = _news_link_line({"sources": ["东财", "同花顺"], "title": "T",
+                          "links": [{"source": "东财", "url": "https://em.com/a.html"},
+                                    {"source": "同花顺", "url": "https://ths.com/b.shtml"}]})
+    assert "[东财](https://em.com/a.html)" in md and "[同花顺](https://ths.com/b.shtml)" in md
+
+    fb = _news_link_line({"sources": ["财联社"], "title": "美出口管制新规拖累AI硬件股", "links": []})
+    assert "在财联社搜索原文" in fb and "cls.cn/searchPage" in fb
+    assert "https" in fb
+
+    assert _news_link_line({"sources": ["未知源"], "title": "T", "links": []}) == ""
+
+
+def test_merge_news_items_accumulates_links():
+    from src.event.discovery import merge_news_items
+    got = merge_news_items([
+        {"time": "t", "title": "同一条新闻", "content": "c", "sources": ["财联社"], "url": ""},
+        {"time": "t", "title": "同一条新闻", "content": "c", "sources": ["东财"],
+         "url": "https://em.com/x.html"},
+    ])
+    assert len(got) == 1
+    assert got[0]["sources"] == ["财联社", "东财"]
+    assert got[0]["links"] == [{"source": "东财", "url": "https://em.com/x.html"}]
+    assert got[0]["url"] == "https://em.com/x.html"
+
+
+def test_markdown_includes_why_section_and_rank_note():
+    ctx = _fake_ctx()
+    ctx["screen"]["why_these_stocks"] = "①事件→载板→谁收钱；②这几只主营均含封装基板；③纯 PCB 无基板的落选（如某纯板厂）。"
+    ctx["screen"]["picks"][0]["rank_note"] = "主营直接含 IC 封装基板，比第二名更贴事件产品"
+    md = event_context_markdown(ctx)
+    assert "## 🧲 为什么是这 2 只" in md
+    assert md.index("## 🧭 新闻分析") < md.index("## 🧲 为什么是这 2 只") < md.index("## 🎯 事件标的")
+    assert "③纯 PCB 无基板的落选" in md
+    assert "排位：主营直接含 IC 封装基板" in md
+
+
+def test_markdown_omits_why_section_when_absent():
+    md = event_context_markdown(_fake_ctx())   # fake ctx 无 why_these_stocks
+    assert "🧲" not in md and "排位：" not in md   # 缺字段就整节不出现，不留空标题

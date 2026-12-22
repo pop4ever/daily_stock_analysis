@@ -84,6 +84,23 @@ def run_event_probe(hours: int = 6, top: int = 5, max_ranks: int = 3,
     return None
 
 
+def _news_link_line(n: dict) -> str:
+    """新闻原文链接行：多源各给一条；接口无链接的源（财联社）给检索兜底并标明是搜索。"""
+    from .discovery import search_url
+
+    links = [l for l in (n.get("links") or []) if l.get("url")]
+    if not links and n.get("url"):
+        links = [{"source": (n.get("sources") or ["-"])[0], "url": n["url"]}]
+    if links:
+        return "🔗 原文：" + "｜".join(f"[{l['source']}]({l['url']})" for l in links)
+    parts = []
+    for s in (n.get("sources") or []):
+        u = search_url(s, n.get("title", ""))
+        if u:
+            parts.append(f"[在{s}搜索原文]({u})")
+    return ("🔗 " + "｜".join(parts)) if parts else ""
+
+
 def event_context_markdown(ctx: dict) -> str:
     """「事件驱动」报告块（推送头部 / artifact 存档共用）。
 
@@ -105,6 +122,9 @@ def event_context_markdown(ctx: dict) -> str:
             content = str(n.get("content", "") or "").strip()
             if content and content != n.get("title"):
                 lines.append(f"> {content}")
+            link_line = _news_link_line(n)
+            if link_line:
+                lines.append(link_line)
             lines.append("")
     else:
         lines.append("## 📰 事件新闻")
@@ -134,6 +154,13 @@ def event_context_markdown(ctx: dict) -> str:
                      f"（来源：{scr.get('source', '')}，候选池 {scr.get('n_cands', '?')} 只）")
     lines.append("")
 
+    why = str(scr.get("why_these_stocks", "") or "").strip()
+    if why:
+        lines.append(f"## 🧲 为什么是这 {len(scr.get('picks', []) or [])} 只")
+        lines.append("")
+        lines.append(why)
+        lines.append("")
+
     lines.append("## 🎯 事件标的（按事件关联度排序；技术面/基本面见下方个股报告）")
     lines.append("")
     for i, p in enumerate(scr.get("picks", []), 1):
@@ -143,6 +170,8 @@ def event_context_markdown(ctx: dict) -> str:
                      f"｜{p.get('direction', '')}")
         if p.get("logic"):
             lines.append(f"   - {p['logic']}")
+        if p.get("rank_note"):
+            lines.append(f"   - 排位：{p['rank_note']}")
     for p in scr.get("prots_missing", []):
         lines.append(f"⚠️ 事件主体 {p.get('name')}（{p.get('code')}）未进 Top，见个股报告复核")
     return "\n".join(lines)
@@ -159,6 +188,7 @@ def save_event_context(ctx: dict, reports_dir: str) -> str:
         import json
         f.write(json.dumps({"event": ctx["event"],
                             "news_items": ctx["event"].get("news_items", []),
+                            "why_these_stocks": ctx["screen"].get("why_these_stocks", ""),
                             "boards": ctx["screen"].get("boards"),
                             "source": ctx["screen"].get("source"),
                             "picks": [{k: p.get(k) for k in

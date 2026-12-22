@@ -70,8 +70,25 @@ def parse_ts(ts: str) -> Optional[float]:
     return None
 
 
+def search_url(source: str, title: str) -> str:
+    """没有原文链接的源（实测财联社接口无"链接"列）给的检索兜底链接。
+
+    明确标注为"搜索"，不伪装成原文链接。
+    """
+    from urllib.parse import quote
+    q = quote((title or "")[:30])
+    if not q:
+        return ""
+    if source == "财联社":
+        return f"https://www.cls.cn/searchPage?keyword={q}&type=telegram"
+    return ""
+
+
 def merge_news_items(items: List[dict]) -> List[dict]:
-    """按 norm_title 跨源去重；同名不同源只保留一条并累积 sources。"""
+    """按 norm_title 跨源去重；同名不同源只保留一条并累积 sources 与 links。
+
+    links 按来源各留一条原文链接——同一条新闻常有两个源，链接也各给一个。
+    """
     seen: dict = {}
     merged: List[dict] = []
     for it in items:
@@ -82,8 +99,16 @@ def merge_news_items(items: List[dict]) -> List[dict]:
             src = it["sources"][0]
             if src not in seen[key]["sources"]:
                 seen[key]["sources"].append(src)
+            url = it.get("url", "")
+            if url and all(l.get("source") != src for l in seen[key].get("links", [])):
+                seen[key].setdefault("links", []).append({"source": src, "url": url})
+            if url and not seen[key].get("url"):
+                seen[key]["url"] = url
             continue
-        seen[key] = dict(it)
+        entry = dict(it)
+        entry["links"] = ([{"source": it["sources"][0], "url": it["url"]}]
+                          if it.get("url") else [])
+        seen[key] = entry
         merged.append(seen[key])
     return merged
 
@@ -96,10 +121,12 @@ def _row_to_item(label: str, row) -> Optional[dict]:
     # bug：只读发布时间导致 20 条全是"无时间戳"被丢，本版修复）。
     if ts and "-" not in ts:
         ts = f"{str(row.get('发布日期', '') or '').strip()} {ts}".strip()
+    # 原文链接：东财/同花顺/富途 有"链接"列，财联社接口没有（2026-12-22 实测列名）
+    url = str(row.get("链接", "") or "").strip()
     if not title and not content:
         return None
     return {"time": ts or "?", "title": title or content[:40],
-            "content": content[:400], "sources": [label]}
+            "content": content[:400], "sources": [label], "url": url}
 
 
 def fetch_news(hours: int = 6, warn: Callable[[str], None] = print) -> List[dict]:
@@ -226,7 +253,8 @@ def adjudicate(news: List[dict], rank: int = 1,
     ids = [i for i in out.get("news_ids", [])
            if isinstance(i, int) and 1 <= i <= len(news)][:3]
     picked = _pick_news_items(news, ids, str(out.get("event_summary", "")))
-    out["news_items"] = [{k: n.get(k) for k in ("time", "sources", "title", "content")}
+    out["news_items"] = [{k: n.get(k) for k in
+                          ("time", "sources", "title", "content", "url", "links")}
                          for n in picked]
     return out
 

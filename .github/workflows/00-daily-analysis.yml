@@ -560,6 +560,14 @@ jobs:
             MODE="event"
             EVENT_PROBE_ARG="--event-probe"
           fi
+
+          # 18:00 定时自选股日报：分析照跑、报告与 Web 照常存档，但**不推群**
+          # （用户 2026-12-22 要求：群里只留事件卡）。手动 Run workflow 仍会推，便于测试。
+          NO_NOTIFY_ARG=""
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" = "0 10 * * 1-5" ]; then
+            NO_NOTIFY_ARG="--no-notify"
+            echo "ℹ️ 定时自选股日报：只存档不推送（Web 工作台/历史报告照常可看）"
+          fi
           
           echo "=========================================="
           echo "🚀 A股自选股智能分析系统"
@@ -660,14 +668,15 @@ jobs:
           fi
 
           # 执行分析
+          # 注意：event 分支**不能**带 NO_NOTIFY_ARG——事件卡就是要推群的
           if [ "$MODE" = "market-only" ]; then
-            python main.py --market-review $FORCE_RUN_ARG
+            python main.py --market-review $FORCE_RUN_ARG $NO_NOTIFY_ARG
           elif [ "$MODE" = "stocks-only" ]; then
-            python main.py --no-market-review $FORCE_RUN_ARG
+            python main.py --no-market-review $FORCE_RUN_ARG $NO_NOTIFY_ARG
           elif [ "$MODE" = "event" ]; then
             python main.py --event-screen $EVENT_PROBE_ARG --no-market-review $FORCE_RUN_ARG
           else
-            python main.py $FORCE_RUN_ARG
+            python main.py $FORCE_RUN_ARG $NO_NOTIFY_ARG
           fi
 
           # ==========================================================
