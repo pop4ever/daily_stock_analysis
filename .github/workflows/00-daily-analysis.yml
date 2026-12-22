@@ -395,6 +395,9 @@ jobs:
           # 方式二：飞书 Webhook
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+          # 飞书硬限制：单个请求体 ≤ 20 KB；日报全文 22 KB+，DSA 按此值分片。
+          # 默认 20000 贴着 20480 天花板，包一层卡片容易顶穿，故留到 18000。
+          FEISHU_MAX_BYTES: ${{ vars.FEISHU_MAX_BYTES || '18000' }}
           FEISHU_WEBHOOK_KEYWORD: ${{ vars.FEISHU_WEBHOOK_KEYWORD || secrets.FEISHU_WEBHOOK_KEYWORD }}
           # 钉钉 Webhook
           DINGTALK_WEBHOOK_URL: ${{ secrets.DINGTALK_WEBHOOK_URL }}
