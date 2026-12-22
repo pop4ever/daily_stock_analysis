@@ -273,7 +273,9 @@ def step_adjudicate(news: list, rank: int, excludes: list = None):
 只输出 JSON：
 {{"event_summary":"事件一句话摘要","category":"业绩|政策|订单|产品|资本运作|监管|其他",
 "affected_direction":"利好/利空/中性","sector_keywords":["3-6个中文板块或产业关键词，要具体如'固态电池'而非'新能源'"],
-"priced_in":0到100整数,"tradeability":0到100整数,"why":"一句话理由"}}"""
+"priced_in":0到100整数,"tradeability":0到100整数,
+"protagonists":["新闻里点名受益/受损的公司中文名(只写A股的,没有就空数组)"],
+"why":"一句话理由"}}"""
     raw = llm(prompt)
     out = extract_json(raw)
     if not isinstance(out, dict):
@@ -348,7 +350,8 @@ def step_score(event: dict, cands: list, top: int):
     print(f"\n── 段2c LLM 关联分打分 → Top {top} ──")
     if not cands:
         sys.exit("候选池为空，无法打分")
-    lines = [f"- {c['code']} {c['name']}｜板块:{'/'.join(c['boards'])}｜热榜在榜:{'是' if c['on_hotlist'] else '否'}"
+    lines = [f"- {c['code']} {c['name']}｜板块:{'/'.join(c['boards'])}"
+             + ("｜**事件主体**" if "事件主体" in c["boards"] else "｜热榜:" + ("是" if c["on_hotlist"] else "否"))
              for c in cands[:80]]
     prompt = f"""事件：{event['event_summary']}（{event['affected_direction']}，{event['category']}）
 理由：{event['why']}
@@ -359,6 +362,7 @@ def step_score(event: dict, cands: list, top: int):
 给每只股票打**事件关联分**（0-100），只允许依据「股票名称 + 所属板块 + 事件」三者推理，
 不要引入任何技术面/基本面/涨跌幅信息（本阶段它们不是判据）。
 
+输入里标注「事件主体」的公司是新闻点名的当事人，它天然是核心关联，但**方向**仍要单独判（受益还是受损）。
 评分锚点：
 - 85-100 核心受益：公司主营与该事件直接对应（事件的产品/订单/客户就是它）
 - 60-84  直接受益或重要供应商：能讲出具体传导路径
@@ -368,7 +372,7 @@ def step_score(event: dict, cands: list, top: int):
 ⚠ 只知道股票名字、不知道主营时，宁保守：说不出具体传导路径的不得超过 59 分。
 
 只输出 JSON：
-{{"picks":[{{"code":"002460","name":"赣锋锂业","score":72,"link_type":"核心受益|直接受益|细分沾边|概念蹭边",
+{{"picks":[{{"code":"002460","name":"赣锋锂业","score":72,"direction":"利好|利空|中性","link_type":"核心受益|直接受益|细分沾边|概念蹭边",
 "logic":"一句话受益传导路径（必须落到具体业务）"}}]}}
 按 score 从高到低，最多输出 {top * 2} 条。"""
     raw = llm(prompt, max_tokens=2400)
@@ -518,11 +522,108 @@ def step_ths_themes() -> list:
     return names
 
 
+def load_concept_map():
+    """L1：读 data/concept_map.json（sync_tdx_concepts.py 产）。返回 (菜单名, 全量map) 或 None。"""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "data", "concept_map.json")
+    if not os.path.exists(path):
+        return None
+    try:
+        import json as _json
+        d = _json.load(open(path, encoding="utf-8"))
+        ts = time.mktime(time.strptime(d["fetched_at"][:19], "%Y-%m-%dT%H:%M:%S"))
+        if time.time() - ts > 7 * 86400:
+            print(f"  ⚠ 快照已过期（{d['fetched_at']}），降级备用源")
+            return None
+        menu = [n for n, v in d["boards"].items() if v["kind"] in ("concept", "industry")]
+        print(f"\n── 段2 原料：TDX 本地快照 {d['n_boards']} 板块 / {d['n_constituents']} 成分"
+              f"（{d['fetched_at'][:16]}，菜单={len(menu)}: 概念+行业）──")
+        return menu, d["boards"]
+    except Exception as e:
+        print(f"  ⚠ 快照读取失败（{type(e).__name__}），降级备用源")
+        return None
+
+
+def candidates_from_map(boards: list, boards_map: dict, hot: dict) -> list:
+    print("\n── 段2b 从 TDX 快照取板块成分并集 ──")
+    seen = {}
+    for b in boards:
+        for s in boards_map.get(b, {}).get("stocks", []):
+            code = s["code"].split(".")[0].zfill(6)
+            if code not in seen:
+                seen[code] = {"code": code, "name": s["name"], "boards": [b],
+                              "on_hotlist": code in hot}
+            elif b not in seen[code]["boards"]:
+                seen[code]["boards"].append(b)
+    cands = list(seen.values())
+    print(f"  候选池 {len(cands)} 只（热榜在榜 {sum(1 for c in cands if c['on_hotlist'])} 只，仅标注不淘汰）")
+    return cands
+
+
+def step_protagonists(event: dict, hot: dict):
+    """事件主体强制入选（计划 §8.3）：新闻点名公司 → TDX get_match_stkinfo 定位。"""
+    names = [n for n in (event.get("protagonists") or []) if str(n).strip()]
+    if not names:
+        return []
+    print(f"\n── 段2p 事件主体定位：{names} ──")
+    import subprocess as sp
+
+    def tunnel_ok():
+        probe = ('curl -s --connect-timeout 3 -X POST http://127.0.0.1:18709/ '
+                 "-H 'Content-Type: application/json; charset=utf-8' "
+                 """-d '{"id":0,"method":"get_sector_list","params":{"list_type":0}}' """
+                 "| head -c 20")
+        return bool(sp.run(["bash", "-c", probe], capture_output=True, timeout=8).stdout.strip())
+
+    fresh = False
+    if not tunnel_ok():
+        r = sp.run(["ssh", "-M", "-S", "/tmp/spike_tdx_ctl", "-f", "-N",
+                    "-L18709:127.0.0.1:17709", "win11"], capture_output=True, timeout=30)
+        if r.returncode != 0 or not tunnel_ok():
+            print("  ⚠ TDX 隧道不可用，事件主体定位跳过（不阻塞）")
+            return []
+        fresh = True
+    try:
+        found = []
+        for kw in names:
+            body = json.dumps({"id": 1, "method": "get_match_stkinfo",
+                               "params": {"key_word": kw}}).encode()
+            req = urllib.request.Request(
+                "http://127.0.0.1:18709/", data=body,
+                headers={"Content-Type": "application/json; charset=utf-8"})
+            try:
+                d = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "replace"))
+                rows = (d.get("result") or {}).get("Value") or []
+            except Exception as e:
+                print(f"  ⚠ {kw} 定位失败: {type(e).__name__}")
+                continue
+            hit = None
+            for row in rows:
+                nm = str(row.get("Name", ""))
+                if nm and kw in nm:  # 只接受名字里真含关键词的，防错配
+                    hit = row
+                    break
+            if hit:
+                code = str(hit.get("Code", "")).split(".")[0].zfill(6)
+                if code:
+                    found.append({"code": code, "name": str(hit.get("Name", "")),
+                                  "boards": ["事件主体"], "on_hotlist": code in hot})
+                    print(f"  ✅ {kw} → {code} {hit.get('Name')}")
+            else:
+                print(f"  ⚠ {kw} 无名字含关键词的匹配（候选: {[str(r.get('Name')) for r in rows[:3]]}）")
+        return found
+    finally:
+        if fresh:
+            sp.run(["ssh", "-S", "/tmp/spike_tdx_ctl", "-O", "exit", "win11"],
+                   capture_output=True, timeout=10)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--hours", type=int, default=6, help="电报流取最近几小时")
     ap.add_argument("--top", type=int, default=5)
-    ap.add_argument("--source", choices=["sina", "em"], default="sina", help="概念板块与成分股来源")
+    ap.add_argument("--source", choices=["auto", "tdx", "sina"], default="auto",
+                    help="映射来源：auto=TDX快照优先,降级sina; tdx=只用快照; sina=直接新浪")
     ap.add_argument("--hot", action="store_true", help="尝试拉东财热榜（本机出口通常被拒）")
     ap.add_argument("--min-cands", type=int, default=8, help="板块成分池少于这个数就走兜底路径")
     ap.add_argument("--event-rank", type=int, default=1, help="取第几顺位事件（跑多次换样本用）")
@@ -533,12 +634,25 @@ def main():
     print(f"Phase 0 原型 | LLM={LLM_MODEL} @ {LLM_URL} | {time.strftime('%F %T')}")
     news = step_fetch_news(args.hours)
     hot = step_fetch_hotlist(args.hot)
-    concepts, key_map = step_fetch_concepts(args.source)
     excludes = [e.strip() for e in args.exclude.split("；") if e.strip()]
     event = step_adjudicate(news, args.event_rank, excludes)
-    boards = step_pick_boards(event, concepts, key_map)
-    cands = step_candidates(boards, key_map, hot) if boards else []
-    print(f"  板块路径得到候选 {len(cands)} 只（门槛 {args.min_cands} 只）")
+
+    prots = step_protagonists(event, hot)
+    l1 = load_concept_map() if args.source in ("auto", "tdx") else None
+    if l1:
+        concepts, boards_map = l1
+        boards = step_pick_boards(event, concepts, {n: n for n in concepts})
+        cands = candidates_from_map(boards, boards_map, hot) if boards else []
+    else:
+        concepts, key_map = step_fetch_concepts("sina")
+        boards = step_pick_boards(event, concepts, key_map)
+        cands = step_candidates(boards, key_map, hot) if boards else []
+
+    by_code = {p["code"]: p for p in prots}
+    for c in cands:
+        by_code.setdefault(c["code"], c)
+    cands = list(by_code.values())  # 事件主体已在池里（板块重复的保留事件主体标签）
+    print(f"  板块路径候选 {len(cands)} 只（含事件主体 {len(prots)} 只，门槛 {args.min_cands}）")
 
     if len(cands) >= args.min_cands:
         picks = step_score(event, cands, args.top)
@@ -555,10 +669,15 @@ def main():
     print("板块: " + (str(boards) if boards else "（未命中，走提名+接地）") + " | 候选池来源: " + src_label)
     print(f"{'-'*72}")
     for i, p in enumerate(picks, 1):
-        flag = "🔥" if p["on_hotlist"] else "  "
+        flag = ("🎯" if "事件主体" in p.get("boards", []) else "🔥" if p["on_hotlist"] else "  ")
         print(f"{i}. {flag} {p['code']} {p['name']:<10} 关联 {p.get('score')}  {p.get('link_type')}  [{p.get('direction','?')}]")
         print(f"      路径: {p.get('logic')}")
         print(f"      板块: {'/'.join(p['boards'])} | 主营: {p.get('main_business','')}")
+    prot_codes = {p["code"] for p in prots}
+    missing = prot_codes - {p["code"] for p in picks}
+    if missing:
+        names = [f"{p['code']} {p['name']}" for p in prots if p["code"] in missing]
+        print(f"⛔ 事件主体未进 Top：{'、'.join(names)}（打分器给分不足，人工复核）")
     print(f"{'='*72}\n总耗时 {time.time()-t0:.0f}s")
     print("验收（计划 Phase 0 门）：人工判 Top5 相关性命中 ≥60% → 达标；否则只修 prompt。")
 
