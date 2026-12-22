@@ -148,6 +148,7 @@ ADJUDICATE_PROMPT = """以下是多源（财联社/东财/同花顺/富途）合
 排除：纯行情快讯、无信息量一句话、已充分兑现的旧闻。{excludes_block}
 只输出 JSON：
 {{"event_summary":"事件一句话摘要",
+"news_ids":[支撑该事件的新闻行号，1到3个],
 "category":"业绩|政策|订单|产品|资本运作|监管|其他",
 "direction":"利好|利空|中性|多空分化",
 "why_beneficiary":"受益方逻辑一句话（direction=利好或多空分化时必填，否则空串）",
@@ -165,8 +166,9 @@ direction=多空分化 用于「A类公司受益同时B类公司受损」的事�
 
 def adjudicate(news: List[dict], rank: int = 1,
                excludes: Optional[List[str]] = None) -> dict:
-    lines = [f"[{n['time']}|{'/'.join(n['sources'])}] {n['title']}｜{n['content'][:150]}"
-             for n in news[:120]]
+    # 行首编号 [N] 供裁决回传 news_ids（事件→原文新闻的可追溯链，供推送展示）
+    lines = [f"[{i}] [{n['time']}|{'/'.join(n['sources'])}] {n['title']}｜{n['content'][:150]}"
+             for i, n in enumerate(news[:120], 1)]
     excludes_block = ""
     if excludes:
         excludes_block = ("\n以下事件已选过，必须避开："
@@ -180,6 +182,11 @@ def adjudicate(news: List[dict], rank: int = 1,
             out[k] = []
     if not out.get("event_summary"):
         raise EventLLMError("事件裁决缺 event_summary", raw=str(out)[:500])
+    # 回溯源新闻（截到 3 条，越界丢弃）：推送展示的"新闻原文+来源+时间"来自这里
+    ids = [i for i in out.get("news_ids", [])
+           if isinstance(i, int) and 1 <= i <= len(news)][:3]
+    out["news_items"] = [{k: n.get(k) for k in ("time", "sources", "title", "content")}
+                         for i in ids for n in [news[i - 1]]]
     return out
 
 

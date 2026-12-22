@@ -164,6 +164,11 @@ from src.event.api import event_context_markdown, save_event_context  # noqa: E4
 def _fake_ctx():
     return {
         "event": {"event_summary": "揖斐电产能售罄", "category": "产品", "direction": "利好",
+                  "news_items": [
+                      {"time": "2026-12-22 16:45:10", "sources": ["财联社", "东财"],
+                       "title": "揖斐电：2035年产能接近售罄",
+                       "content": "英伟达核心基板供应商揖斐电表示AI基板产能已被预订至2035年。"},
+                  ],
                   "priced_tier": "未定价", "tradeability": 85,
                   "why_beneficiary": "载板需求验证", "why_victim": ""},
         "screen": {"source": "TDX快照", "boards": ["PCB概念"],
@@ -184,12 +189,27 @@ def _fake_ctx():
 def test_event_context_markdown_structure():
     md = event_context_markdown(_fake_ctx())
     assert md.startswith("# 🎯 事件驱动选股")
-    assert "揖斐电产能售罄" in md
+    # 顺序：新闻(带来源+时间) → 分析 → 标的（用户 2026-12-22 版式要求）
+    i_news = md.index("## 📰 事件新闻")
+    i_ana = md.index("## 🧭 新闻分析")
+    i_pick = md.index("## 🎯 事件标的")
+    assert i_news < i_ana < i_pick
+    assert "【财联社/东财｜12-22 16:45】" in md      # 来源+时间展示
+    assert "产能已被预订至2035年" in md               # 新闻原文引用
+    assert "**事件**：揖斐电产能售罄" in md            # 规范化摘要进分析节
     assert "🎯事件主体" in md
     assert "鹏鼎控股（002938）" in md
     assert "关联 95" in md
     assert "未进 Top" in md          # prots_missing 警示
     assert "受益逻辑" in md and "受损逻辑" not in md
+
+
+def test_event_context_markdown_no_news_fallback():
+    ctx = _fake_ctx()
+    ctx["event"]["news_items"] = []
+    md = event_context_markdown(ctx)
+    assert "裁决未回传原文行" in md      # 降级说明而非空缺
+    assert "新闻分析" in md              # 后续结构完整
 
 
 def test_save_event_context(tmp_path):
