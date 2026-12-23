@@ -98,7 +98,11 @@ def _finish_event(event: dict, res: dict, warn) -> Optional[dict]:
     端到端**根本走不到**，避开清单连台账都没进（return 在 _record_picks 之前）。
     """
     picks, avoid = res.get("picks") or [], res.get("avoid") or []
-    if not picks and not avoid:
+    # 模型明确判定没有可买一侧 → 哪怕一个标的都没抓到，也要把这张卡推出去，
+    # 否则会退化成"整轮静默放弃"，用户完全看不出这套系统今天判了个"没法买"。
+    # 只在显式 none 时短路；字段缺失（老模型/截断）当未知，不影响正常轮。
+    none_side = str(event.get("buy_side", "")).strip().lower() in ("none", "no", "无", "没有")
+    if (not picks and not avoid) and not none_side:
         warn("事件选股结果为空，放弃事件模式")
         return None
     if not picks:

@@ -182,6 +182,10 @@ ADJUDICATE_PROMPT = """以下是多源（财联社/东财/同花顺/富途）合
 "direction":"利好|利空|中性|多空分化",
 "why_beneficiary":"受益方逻辑一句话（direction=利好或多空分化时必填，否则空串）",
 "why_victim":"受损方逻辑一句话（direction=利空或多空分化时必填，否则空串）",
+"buy_side":"A股这一轮**能买**的是谁：环节/板块 + 一句话理由。
+  利空事件也必须回答，方向有这几种：对手被限制→份额/提价受益方、替代方案受益方、
+  供给收缩方、配额或指标持有者、受损方的上游转单者；
+  实在一个都没有就填 none（填 none 就别硬编故事）",
 "priced_tier":"未定价|初步定价|充分定价",
 "sector_keywords":["3-6个中文板块或产业关键词，要具体如'固态电池'而非'新能源'"],
 "protagonists":["新闻里点名的A股公司中文名（只写A股，没有就空数组）"],
@@ -247,6 +251,10 @@ def adjudicate(news: List[dict], rank: int = 1,
     for k in ("sector_keywords", "protagonists"):
         if not isinstance(out.get(k), list):
             out[k] = []
+    # buy_side 缺失 ≠ 没有可买一侧：老模型/超时截断都会没这个键。
+    # 缺失按"未知"处理（照常跑映射），只有模型明确写 none 才走无可买方向分支。
+    if not isinstance(out.get("buy_side"), str):
+        out["buy_side"] = "" if out.get("buy_side") is None else str(out.get("buy_side"))
     if not out.get("event_summary"):
         raise EventLLMError("事件裁决缺 event_summary", raw=str(out)[:500])
     # 回溯源新闻（截到 3 条，越界丢弃）：推送展示的"新闻原文+来源+时间"来自这里

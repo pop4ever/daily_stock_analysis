@@ -193,8 +193,11 @@ def pick_boards(event: dict, menu: List[str],
 关键词：{event.get('sector_keywords')}
 {("受益逻辑：" + event['why_beneficiary']) if event.get('why_beneficiary') else ""}
 {("受损逻辑：" + event['why_victim']) if event.get('why_victim') else ""}
+{("可买一侧：" + event['buy_side']) if event.get('buy_side') else ""}
 
 从**上面这张表里**选出与事件关联最直接的 1-5 个板块名。硬要求：
+- **只做多**：优先选「可买一侧」所在板块。受损方板块只有在能顺带指出
+  「谁的对手被压制 / 谁转单受益」时才选；纯受损板块选进来等于推一份不能买的名单
 - 必须是表里逐字存在的名字，一个字都不能改；表里没有就不硬凑，返回空数组
 - 优先细分板块（'固态电池'优于'新能源汽车'）
 - 万金油板块（'华为概念'这类）不选
@@ -631,13 +634,6 @@ def score(event: dict, cands: List[dict], top: int = 5,
     # G1 硬闸：受损方**不得**占买入位。以前只排序不剔除（"利空股值得被关注，但不占受益位"），
     # 结果事件只有受损侧时 top-5 全是利空股（2026-12-23 15:10 那轮 5/5 全利空，实测台账）。
     # A 股个股做空不可执行（转融券暂停、券源枯竭），推利空股没有任何变现路径 → 劈成避开清单。
-    def is_victim(p):
-        return p.get("direction") == "利空" or p.get("link_type") == "直接受损"
-    buy = [p for p in picks if not is_victim(p)]
-    if avoid_out is not None:
-        avoid_out.extend(p for p in picks if is_victim(p))
-    if avoid_out and len(avoid_out) + len(buy) != len(picks):
-        warn("方向劈叉计数对不上（可买+避开 != 打分总数），按可买清单继续")
     buy, victims = split_buy_avoid(picks)   # G1 硬闸
     if avoid_out is not None:
         avoid_out.extend(victims)

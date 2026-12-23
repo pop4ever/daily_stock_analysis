@@ -1772,3 +1772,42 @@ def test_run_event_screen_still_gives_up_when_truly_empty(monkeypatch):
     api = _fake_probe_env(monkeypatch, {"picks": [], "avoid": [],
                                         "source": "TDX", "boards": []})
     assert api.run_event_screen(hours=6, warn=lambda m: None) is None
+
+
+# ---------- G3：利空事件也必须翻出「可买一侧」 ----------
+
+def test_adjudicate_schema_requires_buy_side():
+    """schema 里没有这个字段，模型永远不会回答；这条钉住提示词与兜底归一化。"""
+    import src.event.discovery as D
+    assert '"buy_side"' in D.ADJUDICATE_PROMPT
+    assert "none" in D.ADJUDICATE_PROMPT           # 明确给了"没有就填 none"的出口
+    seen = {}
+    def fake_chat(prompt, max_tokens=800):
+        return {"event_summary": "e", "buy_side": None, "sector_keywords": "不是列表"}
+    D.chat_json = fake_chat
+    out = D.adjudicate([{"time": "t", "sources": ["s"], "title": "x", "content": "y"}])
+    assert out["buy_side"] == ""                     # None 归一成空串，不是抛错
+    assert isinstance(out["sector_keywords"], list)  # 顺带确认没把别的校验带坏
+
+
+def test_screen_uses_buy_side_in_board_choice(monkeypatch):
+    """可买一侧必须真的进选板块提示词——只加 schema 不接线等于没做。"""
+    from src.event import mapping as Mp
+    cap = {}
+    monkeypatch.setattr(Mp, "chat_json",
+                        lambda prompt, max_tokens=400: cap.setdefault("p", prompt)
+                        and {"boards": [], "note": ""})
+    Mp.pick_boards({"event_summary": "耗能监管", "direction": "利空",
+                    "why_victim": "IDC 受损", "buy_side": "液冷温控：受损方必须改造，订单流向温控厂",
+                    "sector_keywords": ["数据中心"]},
+                   ["液冷服务", "数据中心"], warn=lambda m: None)
+    assert "液冷温控" in cap["p"] and "只做多" in cap["p"]
+
+
+def test_finish_event_pushes_card_when_model_says_no_side(monkeypatch):
+    """模型明确 none 且一个标的都没抓到：仍要推「无可买方向」，不能静默放弃。"""
+    import src.event.api as api
+    ctx = api._finish_event({"event_summary": "e", "buy_side": "none"},
+                            {"picks": [], "avoid": []}, warn=lambda m: None)
+    assert ctx is not None, "判了'没法买'却什么都不说，用户以为系统没跑"
+    assert "## ⚠️ 本轮无可买方向" in api.event_context_markdown(ctx)
