@@ -248,3 +248,17 @@ requests.exceptions.ConnectionError: ('Connection aborted.', RemoteDisconnected(
 5. A 组把注释改英文之外，是否应该顺手加一条 CI 检查防止再混入非 ASCII
    （我这次就是随手加中文注释造成的）？
 6. 方案里有没有"把测试改成迁就实现"的地方？如果有，指出来。
+
+## 复验（2026-12-23 深夜）：13 条已不复现，但**我的跑法曾是错的**
+
+```
+pytest tests/ -q -m "not network"
+  11560 passed / 0 failed / 4 deselected   (7分05秒)
+  11567 passed / 0 failed / 4 deselected   (7分03秒)
+```
+
+A/B/C/D 四组的修复站住了。同时记一条我自己的取证错误：这三轮里我用
+`pytest tests/ -q`（不带 `-m "not network"`）当"全量"，把 `@pytest.mark.network`
+的 TPEX 联网漂移探针算进阻塞门。它按设计会给三种结果（连不上 skip、非 JSON 才 fail、
+正常 pass），于是我"排查"了一个根本不存在的 flaky 三轮。
+**口径错时，被测系统的输出再稳定也不能当证据。** 阻塞门口径见 `scripts/ci_gate.sh`。

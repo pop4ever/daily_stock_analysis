@@ -660,7 +660,10 @@ DATABASE_PATH=~/dsa-data/stock_analysis.db ~/dsa-venv/bin/python scripts/event_p
 凑不满 `top` 只时卡片明说 `只凑到 N 只，缺 M 只（候补深度 EVENT_GATE_EXTRA 不够）`，
 不静默缩水。
 
-## 仍然没做的两件事
+## 仍然没做的事（2026-12-23 深夜复核过状态）
+
+0. **五层去重与方向复核都还没有真实运行证据**：单元与变异自证全过，但 state 里的 `keywords/codes` 要等改动上线后的第一轮才写进去，台账的 `dir_recheck` 也一样。没观测到不等于没生效，生效了也不等于判得对——得看下一轮日志与台账。
+
 
 1. **akshare/EM 盘中是否写当日实时 bar** 未抓现行（凌晨闭市测不了）。已经不需要"抓现行"
    才能防它：新样本一律带 `px_at_screen` 不可变锚，不依赖当日 bar；而校准的
