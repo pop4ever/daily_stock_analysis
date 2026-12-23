@@ -2184,3 +2184,48 @@ def test_to_tx_code_market_aware(monkeypatch):
     monkeypatch.setenv("DSA_EVENT_MARKET", "cn")
     assert V.to_tx_code("600938") == "sh600938"
     assert V.to_tx_code("00700") is None      # A 股轮收到港股码：不给拼出去
+
+
+def _tx_line(tx, n, at):
+    """造一行腾讯 payload：n 个字段，at={下标: 值}。"""
+    f = [""] * n
+    for k, v in at.items():
+        f[k] = str(v)
+    return f
+
+
+def test_parse_tx_line_uses_market_field_map_end_to_end():
+    """真吃 payload：港股 [46] 是英文名，绝不能变成 pb。
+
+    这条测试存在的理由：之前只断言 `markets.tx_fields("hk")["pb"] is None`，
+    把 valuation 改回 A 股下标 `TX_PB=46` 仍然全绿 —— 假哨兵。
+    """
+    from src.event.valuation import parse_tx_line
+    hk = parse_tx_line("hk00700", _tx_line(
+        "hk00700", 78, {1: "腾讯控股", 3: "360.600", 30: "2026/12/23 16:08:14",
+                        39: "13.17", 44: "32780.5526", 45: "32780.5526", 46: "TENCENT"}))
+    assert hk["pb"] is None, "把英文名当 PB 了（字段表没被用上）"
+    assert hk["mcap_yi"] == 32780.5526 and hk["pe_ttm"] == 13.17
+    assert hk["market"] == "hk" and hk["px"] == 360.6
+
+    cn = parse_tx_line("sh600938", _tx_line(
+        "sh600938", 88, {1: "中国海油", 3: "30.83", 30: "20261223161455",
+                         39: "10.52", 44: "921.82", 45: "14653.48", 46: "1.73"}))
+    assert cn["pb"] == 1.73 and cn["market"] == "cn"
+
+    us = parse_tx_line("usAAPL", _tx_line(
+        "usAAPL", 73, {1: "苹果", 3: "341.72", 30: "2026-12-23 10:33:40",
+                       39: "38.05", 44: "49627.66", 45: "49658.66", 46: "Apple Inc."}))
+    assert us["pb"] is None and us["mcap_yi"] == 49658.66 and us["market"] == "us"
+
+    # 关键一条：46 位**恰好是数字**时也不能当 PB。
+    # 少了这条，把字段表改回 A 股 `TX_PB=46` 仍全绿——因为 "TENCENT" 经 _f() 也是 None，
+    # 断言分不出「故意 None」和「垃圾转 None」。真实 payload 哪天在 46 位放个数字
+    # （字段口径漂移），错的就是这条断言拦住的。
+    drift = parse_tx_line("hk00700", _tx_line(
+        "hk00700", 78, {1: "腾讯控股", 3: "360.6", 30: "2026-12-23 16:08:14",
+                        39: "13.17", 44: "32780.55", 45: "32780.55", 46: "1.73"}))
+    assert drift["pb"] is None, "港/美没有 PB 字段，46 位出数字也不能当 PB 用"
+    assert us["asof"] == "20261223", "港/美时间戳要归一成 YYYYMMDD"
+    assert cn["asof"] == "20261223", "A 股口径不变"
+    assert hk["asof"] == "20261223"
