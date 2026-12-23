@@ -59,8 +59,16 @@ def to_tdx_code(code: str) -> Optional[str]:
     return None
 
 
-def to_tx_code(code: str) -> Optional[str]:
-    """600938 → sh600938；非 A 股返回 None。"""
+def to_tx_code(code: str, market: Optional[str] = None) -> Optional[str]:
+    """代码 → 腾讯行情代码。market 省略时读 `DSA_EVENT_MARKET`（默认 cn，行为不变）。
+
+    港/美股**不走 to_tdx_code**：那条路是 A 股专用（对 HK/US 返回 None），
+    而港股必须保持 5 位（hk00700）—— 一旦 zfill(6) 就和 A 股 000700 撞码。
+    """
+    from . import markets
+    m = markets.normalize(market or os.environ.get("DSA_EVENT_MARKET") or "cn")
+    if m != "cn":
+        return markets.tx_symbol(code, m)
     tc = to_tdx_code(code)
     if not tc:
         return None
@@ -158,15 +166,21 @@ def fetch_tencent(codes: List[str], warn: Callable[[str], None] = lambda m: None
         head, payload = line.split("=", 1)
         tx = head.strip().split("_")[-1]
         f = payload.strip().strip('"').split("~")
-        if len(f) <= TX_TOTAL_MCAP or not f[TX_PRICE]:
+        from . import markets
+        mk = "hk" if tx.lower().startswith("hk") else ("us" if tx.lower().startswith("us") else "cn")
+        F = markets.tx_fields(mk)
+        if len(f) <= F["total_mcap"] or not f[F["price"]]:
             continue
+        pb_idx = F["pb"]
         out[by_tx.get(tx, tx)] = {
-            "pe_ttm": _f(f[TX_PE_TTM]),
+            "pe_ttm": _f(f[F["pe_ttm"]]),
             "pe_dyn": None,
-            "pb": _f(f[TX_PB]),
+            # 港/美股那个位置是英文名不是 PB → None（不是 0、不是猜）
+            "pb": _f(f[pb_idx]) if pb_idx is not None else None,
+            "market": mk,
             "dy_ratio": None,
-            "mcap_yi": _f(f[TX_TOTAL_MCAP]),
-            "float_mcap_yi": _f(f[TX_FLOAT_MCAP]),
+            "mcap_yi": _f(f[F["total_mcap"]]),
+            "float_mcap_yi": _f(f[F["float_mcap"]]),
             "mainbiz": None,
             # 选股当时的现价：落台账后不可变，是后验收益唯一稳定的基准锚
             # （当日日 K 是 save_daily_data 的 UPSERT，盘中跑写进去的是未收盘半根）

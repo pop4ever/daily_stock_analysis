@@ -45,6 +45,11 @@ def _event_fp(event: dict) -> str:
         return ""
 
 
+def _market() -> str:
+    from . import markets
+    return markets.current_market()
+
+
 def build_records(event: dict, screen: dict, run_date: str = "") -> List[dict]:
     """picks + 被门槛剔掉的都记（后者 dropped=True），不然只剩幸存者偏差。"""
     run_date = run_date or datetime.now().strftime("%Y-%m-%d")
@@ -62,6 +67,9 @@ def build_records(event: dict, screen: dict, run_date: str = "") -> List[dict]:
             comp = p.get("comp") or {}
             tg = tags.get(code) or {}
             rows.append({
+                # 移植 P0：市场归属。历史 63 行没有这个键（当时只有 A 股，可回填 cn）；
+                # 等港股台账写起来再补就只能靠猜——与「同题材灌水」同类样本 n 独立性错误。
+                "market": _market(),
                 "run_date": run_date,
                 # 同日多轮/重复探测的溯源与去重键（校准按 (event_fp, code) 取首条）
                 "run_id": run_id,

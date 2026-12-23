@@ -31,7 +31,14 @@ CODE_OVERLAP_MIN = 2      # 入选代码重合 ≥2 = 同题材重复（三层�
 
 
 def state_path() -> str:
-    return os.environ.get("DSA_EVENT_STATE") or os.path.expanduser("~/.dsa-event-state.json")
+    """按市场分文件（cn 保持老路径，历史去重记录一条不丢）。
+
+    不分文件会跨市场误杀：第四层「板块关键词共享≥2」让美股遇到 A 股推过的
+    「美联储/降息/黄金」就判已推过；第五层更险——zfill(6) 把港股 00700 变成
+    A 股 000700（模塑科技），两边互相判重。
+    """
+    from . import markets
+    return markets.state_path_for(markets.current_market())
 
 
 def _norm(s) -> str:
