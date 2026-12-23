@@ -6,6 +6,17 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _no_live_llm(monkeypatch):
+    """离线测试一律关掉方向复核的外呼。
+
+    不是图快（虽然确实从 41.9s 回到 1s）：开着的话 screen 测试会真打 LiteLLM，
+    返回值不可控 → 断言随机飘，而且把外网依赖混进了阻塞门。
+    需要测接线的那条自己显式打开。
+    """
+    monkeypatch.setenv("EVENT_DIR_RECHECK", "0")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_telemetry(monkeypatch, tmp_path):
     """单元测试一律不许往仓库 data/event_picks.jsonl 写——那是真实证据台账，
     混进假样本后验校准就会被污染。"""
@@ -2000,3 +2011,88 @@ def test_probe_skips_rank_when_picks_overlap_pushed(monkeypatch, tmp_path):
     ctx = api.run_event_probe(hours=6, max_ranks=2, is_pushed=lambda ev: False,
                               warn=lambda m: None)
     assert calls["rank"] == [1, 2]         # 第 1 个被第五层挡掉，翻了第 2 个
+
+
+# ---------- 方向独立复核（方向标签决定成交，却不能只有"一次判断"） ----------
+
+def test_recheck_marks_disagreement_and_never_raises(monkeypatch):
+    import src.event.recheck as R
+    import src.event.discovery as D
+    def fake(prompt, max_tokens=800):
+        return {"calls": [{"code": "600000", "direction": "利空", "why": "主营是受损方"}]}
+    monkeypatch.setattr(D, "chat_json", fake)
+    monkeypatch.setenv("EVENT_DIR_RECHECK", "1")
+    picks = [{"code": "600000", "name": "甲", "direction": "利好", "main_business": "火电"},
+             {"code": "600001", "name": "乙", "direction": "利好", "main_business": "软件"}]
+    assert R.recheck_directions({"event_summary": "e"}, picks, warn=lambda m: None) == 1
+    assert picks[0]["dir_recheck"] == "利空"
+    # 没回传的那只必须标 unknown，不能默认"一致"（把没测到写成通过是同一种假话）
+    assert picks[1]["dir_recheck"] == "unknown"
+
+
+def test_recheck_failure_is_fail_open(monkeypatch):
+    """复核挂了不许影响选股：picks 不变、不抛异常、标 unknown。"""
+    import src.event.recheck as R
+    import src.event.discovery as D
+    def boom(prompt, max_tokens=800):
+        raise RuntimeError("llm down")
+    monkeypatch.setattr(D, "chat_json", boom)
+    monkeypatch.setenv("EVENT_DIR_RECHECK", "1")   # 开着时挂了也必须 fail-open
+    picks = [{"code": "1", "name": "甲", "direction": "利好"}]
+    assert R.recheck_directions({"event_summary": "e"}, picks, warn=lambda m: None) == 0
+    assert picks[0]["dir_recheck"] == "unknown"
+    assert picks[0]["direction"] == "利好"        # 不覆盖原判断
+
+
+def test_recheck_disabled_by_env(monkeypatch):
+    import src.event.recheck as R
+    import src.event.discovery as D
+    calls = []
+    monkeypatch.setattr(D, "chat_json", lambda p, max_tokens=800: calls.append(1) or {})
+    monkeypatch.setenv("EVENT_DIR_RECHECK", "0")
+    R.recheck_directions({"event_summary": "e"}, [{"code": "1", "direction": "利好"}],
+                         warn=lambda m: None)
+    assert calls == []
+
+
+def test_screen_wires_recheck_into_final_picks(monkeypatch):
+    """接线：复核必须真被 screen 调到、且打在最终 picks 上（只测函数测不到这条）。"""
+    import src.event.mapping as Mp
+    seen = {}
+    def fake_recheck(event, picks, warn=print):
+        seen["codes"] = [p["code"] for p in picks]
+        for p in picks:
+            p["dir_recheck"] = "利空" if p["code"] == "600005" else "利好"
+        return 1
+    monkeypatch.setattr("src.event.recheck.recheck_directions", fake_recheck)
+    monkeypatch.setenv("EVENT_DIR_RECHECK", "1")   # 这条就是要验接线，显式开
+    res = _mock_screen(monkeypatch)
+    assert seen.get("codes"), "screen 根本没调复核"
+    assert any(p.get("dir_recheck") for p in res["picks"])
+
+
+def test_card_flags_recheck_disagreement():
+    ctx = _fake_ctx()
+    ctx["screen"] = dict(ctx["screen"], picks=[dict(
+        ctx["screen"]["picks"][0], direction="利好", dir_recheck="利空",
+        dir_recheck_why="主营是受损方")])
+    md = event_context_markdown(ctx)
+    assert "方向复核不一致" in md and "主营是受损方" in md
+
+
+def test_recheck_unknown_is_not_reported_as_pass():
+    ctx = _fake_ctx()
+    ctx["screen"] = dict(ctx["screen"], picks=[dict(
+        ctx["screen"]["picks"][0], direction="利好", dir_recheck="unknown")])
+    md = event_context_markdown(ctx)
+    assert "复核未取到" in md and "复核通过" in md   # 没测到 ≠ 通过
+
+
+def test_telemetry_carries_dir_recheck():
+    from src.event.telemetry import build_records
+    screen = {"picks": [{"code": "1", "name": "甲", "direction": "利好",
+                         "dir_recheck": "利空", "dir_recheck_why": "主营受损",
+                         "comp": {"total": 70}, "benefit_median": 70, "benefit_spread": 0}],
+              "dropped_valuation": [], "avoid": [], "boards": [], "source": "TDX"}
+    rows = build_records({"event_summary": "e"}, screen)
+    assert rows[0]["dir_recheck"] == "利空" and rows[0]["dir_recheck_why"] == "主营受损"

@@ -81,10 +81,11 @@ def build_records(event: dict, screen: dict, run_date: str = "") -> List[dict]:
                 # 每只票自己的方向：G1 硬闸判的是这个。以前只有事件级 → 台账答不了
                 # 「这只当时被判利空吗」
                 "p_direction": p.get("direction", ""),
-                # 卡片上那个「直接受损」；以前没落库（41/41 全 None）
+                # 卡片上那个「直接受损」；以前没落库（41/41 全 None）→ 台账才能按方向复盘
                 "link_type": p.get("link_type", ""),
-                # 卡片上那个「直接受损」就是它；以前没落库 → 台账无法按方向复盘
-                "link_type": p.get("link_type", ""),
+                # 独立复核的方向：攒「打分方向 vs 复核方向 vs 后验收益」三者关系
+                "dir_recheck": p.get("dir_recheck", ""),
+                "dir_recheck_why": p.get("dir_recheck_why", ""),
                 "priced_tier": ev.get("priced_tier", ""),
                 # 排序依据（复盘「模型自评环节 vs 后来走势」时要能拆开各项）
                 "comp_total": comp.get("total"),

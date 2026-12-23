@@ -322,6 +322,13 @@ def event_context_markdown(ctx: dict) -> str:
             lines.append("   - ⚠️ 方向与事件相反：事件整体利空，这只是受益方（别当利空股）")
         elif _p_dir and _ev_dir and "多空分化" not in (_p_dir, _ev_dir) and _p_dir != _ev_dir:
             lines.append(f"   - ⚠️ 方向分歧：事件判 {_ev_dir}，这只判 {_p_dir}")
+        _rc = str(p.get("dir_recheck", "") or "")
+        if _rc and _rc != "unknown" and _p_dir and _rc != _p_dir:
+            lines.append(f"   - 🔴 **方向复核不一致**：打分判 {_p_dir}，独立复核判 {_rc}"
+                         f"｜{p.get('dir_recheck_why', '')}"
+                         "\n     （方向决定它进不进买入清单，这条分歧请人工看一眼）")
+        elif _rc == "unknown" and _p_dir:
+            lines.append("   - ℹ️ 方向复核未取到（**不是**「复核通过」）")
         if parts:
             def _num(v):
                 f = float(v)

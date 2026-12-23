@@ -811,6 +811,13 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
     have = {id(x) for x in avoid}
     avoid.extend(x for x in extra_avoid if id(x) not in have)
 
+    # 方向复核：方向标签是打分那一次模型判断、没校验，却被 G1 硬闸当成交判据
+    # （15:10 那轮 5/5 利空里有三家电力，方向很可能判错）。这里独立再判一次，
+    # 不一致只标出来不覆盖——两个模型一致也只是相关性高一点，不是真相。
+    if not budget.over("方向复核"):
+        from .recheck import recheck_directions
+        recheck_directions(event, picks, warn=warn)
+
     if avoid:
         warn(f"受损方不占买入位，转避开清单 {len(avoid)} 只："
              + "、".join(f"{a.get('name')}({a.get('code')})" for a in avoid[:6]))
