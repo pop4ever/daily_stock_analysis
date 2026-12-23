@@ -63,3 +63,22 @@
 的工作一起冲掉。三次表现分别是"全量 5 failed"、"还原后 3 failed"、
 "提交里少了 `parse_tx_line` → ImportError"。
 **规矩：变异自证之前必须先 commit。**
+
+## P1' 前置证据：港/美新闻源**本机实测**（2026-12-24 08:2x，mini）
+
+| 源 | 是否需要 key | 实测结果 | 判定 |
+|---|---|---|---|
+| 东财个股新闻 `ak.stock_news_em(symbol=)` | 否 | `00700`→10 条、`09988`→10、`AAPL`→10、`NVDA`→10，中文标题，连打 4 个代码（间隔 2s）未触发限流 | **可用**，P1' 主源 |
+| 港交所披露易 `titleSearchServlet.do` | 否 | `stockId=00700` 近 1 天 2 条（JSON 可直接解析）；`stockId=0` 全市场查询返回 0 条（参数待试） | **可用**（逐股），全市场参数待调 |
+| Yahoo Finance RSS `feeds.finance.yahoo.com/rss/2.0/headline?s=` | 否 | `AAPL` 20 条、`0700.HK` 19 条（英文） | **可用**，港美都通，走英文 prompt |
+| SEC EDGAR `browse-edgar?...&output=atom` | 否 | 8-K 21 条 | **可用**，但 UA 必须声明联系方式，否则 403 |
+| 财联社/东财/同花顺/富途 全球滚源 | 否 | 每 20~30 条里含港美关键词 0~3 条 | **不够**（审核的"P1 会空转"成立） |
+| 华尔街见闻 `api-one.wallstcn.com/.../lives` | 否 | DNS 失败 + 走代理 `Connection reset` | 放弃 |
+| GDELT 2.0 DOC API | 否 | 连打两次 **429**，隔 35s 单发仍 429 | 本机 IP 被限，暂不纳入 |
+
+开源生态（自建方向，符合零 API 成本）：**RSSHub**（42k★，有港交所公告路由，PR #3014 已并入）、
+`longbridge/hkex-rss-monitor`、`frederick623/financestreet`（HKEX 公告 → SQLite + MCP）、
+`agentladle/mcp-hkexnews`。公开 `rsshub.app` 限速，要自建。
+**别信博客**：Alpha Vantage `NEWS_SENTIMENT` 现被标 premium（免费 25 次/日不含它）；
+Massive(原 Polygon) 免费档含 news、5 次/分、历史到 2016，但要注册 key；
+Finnhub 免费只覆盖北美公司；Marketaux 100 次/日 × 3 篇。
