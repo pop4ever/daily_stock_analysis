@@ -2096,3 +2096,91 @@ def test_telemetry_carries_dir_recheck():
               "dropped_valuation": [], "avoid": [], "boards": [], "source": "TDX"}
     rows = build_records({"event_summary": "e"}, screen)
     assert rows[0]["dir_recheck"] == "利空" and rows[0]["dir_recheck_why"] == "主营受损"
+
+
+# ---------- 市场档案（移植 P0：market 必须第一个落，不是 P3） ----------
+
+def test_tx_symbol_shape_per_market():
+    """港股保持 5 位、美股带前缀、A 股仍是 sh/sz/bj。"""
+    from src.event import markets as M
+    assert M.tx_symbol("00700", "hk") == "hk00700"
+    assert M.tx_symbol("700", "hk") == "hk00700"
+    assert M.tx_symbol("AAPL", "us") == "usAAPL"
+    assert M.tx_symbol("AAPL.OQ", "us") == "usAAPL.OQ"
+    assert M.tx_symbol("600938", "cn") == "sh600938"
+    assert M.tx_symbol("000001", "cn") == "sz000001"
+    # 关键反例：港股代码绝不能被 zfill(6) —— 00700 → 000700 就是 A 股模塑科技
+    assert M.tx_symbol("00700", "hk") != "hk000700"
+
+
+def test_tx_fields_pb_is_not_the_name_field():
+    """实测：A 股 [46]=PB，港/美 [46]=英文名。给港股用会静默把名字当 PB。"""
+    from src.event import markets as M
+    assert M.tx_fields("cn")["pb"] == 46
+    assert M.tx_fields("hk")["pb"] is None
+    assert M.tx_fields("us")["pb"] is None
+
+
+def test_state_isolated_per_market(monkeypatch, tmp_path):
+    """跨市场不互相判重；同市场照常判重（两个方向都要钉）。
+
+    第四层「板块关键词共享≥2」与第五层「入选代码重合≥2」原来是全市场共用的：
+    A 股推过「美联储/降息/黄金」，美股同一事件会被判已推过直接跳过；
+    第五层更险——zfill(6) 把港股 00700 变成 A 股 000700，两边互相判重。
+    """
+    from src.event import state as S
+    monkeypatch.delenv("DSA_EVENT_STATE", raising=False)
+    # 隔离只在没显式指定 DSA_EVENT_STATE 时生效（那是人工指定单文件的逃生口），
+    # 所以这里改 HOME 让它落到临时目录，而不是用 env 把两个市场强行指到同一个文件。
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from src.event import markets as M
+    monkeypatch.setenv("DSA_EVENT_MARKET", "cn")
+    p_cn = M.state_path_for("cn")
+    assert p_cn.endswith(".dsa-event-state.json")        # cn 保持老路径，历史一条不丢
+    assert M.state_path_for("hk").endswith("-hk.json")   # 非 A 市场另起文件
+    assert M.state_path_for("us").endswith("-us.json")
+
+    ev_cn = {"event_summary": "美联储宣布降息 25bp", "headline_quotes": ["美联储降息"],
+             "sector_keywords": ["美联储", "降息", "黄金"]}
+    ev_hk = {"event_summary": "降息利好港股黄金股", "headline_quotes": ["港股黄金股走强"],
+             "sector_keywords": ["美联储", "降息", "黄金"]}
+
+    monkeypatch.setenv("DSA_EVENT_MARKET", "cn")
+    S.mark_pushed(ev_cn, codes=["600000"])
+    monkeypatch.setenv("DSA_EVENT_MARKET", "hk")
+    assert S.is_pushed(ev_hk) is False, "港股被 A 股的关键词判重了（没分文件）"
+    # 同市场必须照常判重，否则"隔离"可能只是两边都没记到（假绿）
+    monkeypatch.setenv("DSA_EVENT_MARKET", "cn")
+    S.mark_pushed(ev_cn, codes=["600000"])
+    assert S.is_pushed(ev_cn), "同市场判重失效"
+    assert S.is_pushed({"event_summary": "美联储宣布降息 25bp", "headline_quotes": ["美联储降息"],
+                        "sector_keywords": ["美联储"]}), "同市场判重失效"
+
+
+def test_mcap_floor_not_invented_for_new_markets(monkeypatch):
+    """非 A 市场默认只记市值不设闸——换币种再拍一个数就是重犯「30 亿没依据」。"""
+    from src.event import markets as M
+    monkeypatch.delenv("EVENT_MIN_MCAP_YI_HK", raising=False)
+    monkeypatch.delenv("EVENT_MIN_MCAP_YI_US", raising=False)
+    assert M.mcap_floor_yi("cn") == 30.0
+    assert M.mcap_floor_yi("hk") == 0.0 and M.mcap_floor_yi("us") == 0.0
+
+
+def test_telemetry_records_market(monkeypatch, tmp_path):
+    from src.event import telemetry as T
+    monkeypatch.setenv("DSA_EVENT_MARKET", "hk")
+    rows = T.build_records({"event_summary": "e"},
+                           {"picks": [{"code": "00700", "name": "腾讯控股",
+                                       "comp": {"total": 70}, "benefit_median": 70}],
+                            "dropped_valuation": [], "avoid": [], "boards": [], "source": "TDX"})
+    assert rows[0]["market"] == "hk"
+
+
+def test_to_tx_code_market_aware(monkeypatch):
+    """接线：valuation.to_tx_code 必须真走市场分支（只测 markets 测不到这条）。"""
+    from src.event import valuation as V
+    monkeypatch.setenv("DSA_EVENT_MARKET", "hk")
+    assert V.to_tx_code("00700") == "hk00700"
+    monkeypatch.setenv("DSA_EVENT_MARKET", "cn")
+    assert V.to_tx_code("600938") == "sh600938"
+    assert V.to_tx_code("00700") is None      # A 股轮收到港股码：不给拼出去
