@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  通达信 TQ Local 的单点 ssh 隧道：本机 18709 → win11(AM02) 127.0.0.1:17709
+
+  为什么要 launchd 常驻而不是「谁用谁起」：三个消费端各自起 master 会互相拆线、
+  并且无保活的 master 在上位机睡眠后变成占端口的 TCP 半开僵尸，直接把次日 17:00 的
+  板块同步打死。launchd 负责生死，ServerAlive 负责自愈，消费端只探测本地端口。
+
+  ⚠️ 要临时停它：launchctl bootout gui/$(id -u)/com.homelab.tdx-tunnel
+     （KeepAlive=true 是故意的，kill 进程只会 30s 内被拉起来）
+  ⚠️ 改这个 plist 后必须 bootout + bootstrap，kickstart -k 不重读改过的 plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.homelab.tdx-tunnel</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/ssh</string>
+        <string>-N</string>
+        <string>-o</string><string>ExitOnForwardFailure=yes</string>
+        <string>-o</string><string>ConnectTimeout=8</string>
+        <string>-o</string><string>ServerAliveInterval=15</string>
+        <string>-o</string><string>ServerAliveCountMax=2</string>
+        <string>-o</string><string>BatchMode=yes</string>
+        <string>-L</string><string>18709:127.0.0.1:17709</string>
+        <string>win11</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/weidu/Library/Logs/tdx-tunnel.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/weidu/Library/Logs/tdx-tunnel.log</string>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

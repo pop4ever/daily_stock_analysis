@@ -72,8 +72,41 @@ def load_bars(db: str, codes: List[str]) -> Dict[str, List[tuple]]:
     return dict(out)
 
 
+def suspect_bars(db: str, codes: List[str]) -> set:
+    """疑似「盘中半根」的 bar：写入时点(`created_at`/`updated_at`)的小时落在 09–15
+    且日期就等于该 bar 自己的日期 —— 也就是这根日线在收盘前就被写进去了。
+
+    为什么能用这个判据：`save_daily_data` 是 (code,date) 的 UPSERT，盘中跑（事件模式的
+    probe 每轮都拉行情）会把**未收盘**的当日 bar 写进去，同日之后再抓才会覆盖成真收盘价。
+    从没被重抓过的代码就永远留着盘中价 → 拿它当基准会让后验收益系统性偏高
+    （事件股当日多为冲高，盘中价 < 收盘价）。
+
+    返回 `None` 表示**判据不可用**（老库没有这两列）——不能返回空集冒充「查过、干净」，
+    那是把「没测到」写成「没问题」。
+    """
+    if not os.path.exists(db):
+        return None
+    out = set()
+    con = sqlite3.connect(db)
+    try:
+        cur = con.execute(
+            "select code, date, created_at, updated_at from stock_daily "
+            "where (substr(created_at,1,10)=substr(date,1,10) "
+            "       and substr(created_at,12,2) between '09' and '15') "
+            "   or (substr(updated_at,1,10)=substr(date,1,10) "
+            "       and substr(updated_at,12,2) between '09' and '15')")
+        for code, d, _c, _u in cur.fetchall():
+            out.add((str(code), str(d)[:10]))
+    except sqlite3.OperationalError:
+        return None           # 老库无 created_at/updated_at：判据不可用 ≠ 干净
+    finally:
+        con.close()
+    return out
+
+
 def fwd_ret(bars: List[tuple], run_date: str, horizon: int,
-            px: Optional[float] = None) -> Optional[float]:
+            px: Optional[float] = None,
+            detail: Optional[dict] = None) -> Optional[float]:
     """后验收益。基准的取法决定结论能不能看，所以只允许两种、且分开计数：
 
     1. **首选 `px`**（选股当时抓到的现价，落台账后不可变）。盘后跑和盘中跑都可比。
@@ -93,27 +126,36 @@ def fwd_ret(bars: List[tuple], run_date: str, horizon: int,
         j = base + horizon - 1
         if j >= len(bars):
             return None
+        if detail is not None:
+            detail["dates"] = [bars[j][0]]      # 锚定价模式下只有目标 bar 可能被污染
         return (bars[j][1] / px - 1.0) * 100.0
     if base + horizon >= len(bars):
         return None
     p0, p1 = bars[base][1], bars[base + horizon][1]
+    if detail is not None:
+        detail["dates"] = [bars[base][0], bars[base + horizon][0]]
     return (p1 / p0 - 1.0) * 100.0 if p0 else None
 
 
 def summarize(rows: List[dict], bars: Dict[str, List[tuple]], horizon: int,
-              key: str, min_n: int, min_total: int, title: str) -> bool:
+              key: str, min_n: int, min_total: int, title: str,
+              suspect: Optional[set] = None) -> bool:
     """按 key 分桶出后验收益表；返回「是否够定线」。"""
     cells: Dict[str, List[float]] = defaultdict(list)
     lack = 0
-    n_anchor = n_bar = 0
+    n_anchor = n_bar = n_suspect = 0
     for r in rows:
         k = str(r.get(key) or "（无）")
         px = r.get("px_at_screen")
-        v = fwd_ret(bars.get(str(r.get("code", ""))) or [], str(r.get("run_date", "")),
-                    horizon, px=px if isinstance(px, (int, float)) else None)
+        code = str(r.get("code", ""))
+        detail = {}
+        v = fwd_ret(bars.get(code) or [], str(r.get("run_date", "")), horizon,
+                    px=px if isinstance(px, (int, float)) else None, detail=detail)
         if v is None:
             lack += 1
         else:
+            if suspect and any((code, d) in suspect for d in detail.get("dates", [])):
+                n_suspect += 1
             cells[k].append(v)
             if isinstance(px, (int, float)) and px > 0:
                 n_anchor += 1
@@ -135,6 +177,14 @@ def summarize(rows: List[dict], bars: Dict[str, List[tuple]], horizon: int,
     print(f"\n可判定 {total} 条；后验窗口不足/无行情 {lack} 条（已剔除，不计入任何一桶）。"
           f"\n基准口径：现价锚 {n_anchor} 条 / 次根K线 {n_bar} 条"
           f"（两种口径混合时**不要**跨行比大小，先看能不能把 K线基准那批补上现价）")
+    if suspect is None:
+        print("ℹ️ 盘中半根判据不可用：库里缺 created_at/updated_at 列"
+              "（**这不是「查过、干净」**，是没法查）")
+    else:
+        mark = "⚠️ " if n_suspect else "✅ "
+        print(f"{mark}盘中半根判据：{n_suspect} 条样本用到的 K 线写入时点落在 09–15 且与 bar 同日"
+              + ("——这批收益不可信，定线请先只看有现价锚的样本"
+                 if n_suspect else "（这批 K 线都是收盘后写入的）"))
     return enough
 
 
@@ -181,17 +231,23 @@ def main() -> int:
     for r in picked:
         r["pe_bucket"] = pe_bucket(r.get("pe_ttm"))
 
-    bars = load_bars(db, sorted({str(r.get("code", "")) for r in rows}))
+    codes = sorted({str(r.get("code", "")) for r in rows})
+    bars = load_bars(db, codes)
+    suspect = suspect_bars(db, codes)
     if not bars:
         print(f"⚠️ {db} 里读不到行情（stock_daily 为空或库不存在）——"
               f"后验收益无法计算；等库攒出历史再跑，或先手动补数据")
         return 1
 
-    ok1 = summarize(picked, bars, a.horizon, "pe_bucket", a.min_n, a.min_total, "按 PE 分桶（入选股）")
-    summarize(picked, bars, a.horizon, "chain", a.min_n, a.min_total, "按产业链环节（入选股）")
-    summarize(picked, bars, a.horizon, "stage_role", a.min_n, a.min_total, "按矿/铲子定位（入选股）")
+    ok1 = summarize(picked, bars, a.horizon, "pe_bucket", a.min_n, a.min_total,
+                    "按 PE 分桶（入选股）", suspect=suspect)
+    summarize(picked, bars, a.horizon, "chain", a.min_n, a.min_total,
+              "按产业链环节（入选股）", suspect=suspect)
+    summarize(picked, bars, a.horizon, "stage_role", a.min_n, a.min_total,
+              "按矿/铲子定位（入选股）", suspect=suspect)
     if dropped:
-        summarize(dropped, bars, a.horizon, "name", a.min_n, a.min_total, "被市值门槛剔掉的（验证门槛本身）")
+        summarize(dropped, bars, a.horizon, "name", a.min_n, a.min_total,
+                  "被市值门槛剔掉的（验证门槛本身）", suspect=suspect)
 
     print("\n## 结论")
     if not ok1:

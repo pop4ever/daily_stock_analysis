@@ -13,20 +13,57 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .discovery import call_with_timeout
+from . import tdx_client
 from .llm import EventLLMError, chat_json
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CONCEPT_MAP = os.path.join(REPO, "data", "concept_map.json")
 BIZ_CACHE = os.path.join(REPO, "data", "main_business_cache.json")
 BIZ_TTL_DAYS = 30
-TDX_LOCAL_PORT = 18709
-TDX_CTL = "/tmp/event_tdx_ctl"
+# 本地端口单一真源在 tdx_client（隧道由 launchd com.homelab.tdx-tunnel 常驻维护）；
+# 本模块不起、不杀、不关隧道——原先自己起 master + lsof kill 的写法会造成互相拆线
+TDX_LOCAL_PORT = tdx_client.LOCAL_PORT
+
+
+class BudgetSkip(Exception):
+    """内部哨兵：预算用完时跳出「增强型」阶段（不当作故障）。"""
+
+
+class Budget:
+    """`screen()` 的总时长预算：超了不再做「增强型」工作，带着已有结果降级返回。
+
+    为什么必须有（2026-12-23 架构评审）：能超穿 CI `timeout-minutes` 的是 LLM 段，
+    不是估值段——粗筛最坏 3 轮 × 11 批、单批单次 480s（含重试）。而 job 被 kill 的代价
+    比「结果保守」大得多：台账不落、marker 不写、这一轮 LLM 调用全白烧。
+
+    只闸**增强型**工作（粗筛多出来的轮/批、多出来的采样、深挖、估值门槛）；
+    收敛型工作（粗筛本身、打分本身）跳过会让后面根本没法跑，不闸。
+    """
+
+    def __init__(self, seconds: float, warn: Callable[[str], None] = print):
+        self.deadline = time.monotonic() + max(0.0, seconds)
+        self.warn = warn
+        self.exceeded = ""
+
+    def over(self, stage: str) -> bool:
+        if not self.exceeded and time.monotonic() > self.deadline:
+            self.exceeded = stage
+            self.warn(f"⏱ 超出事件模式时长预算（EVENT_SCREEN_BUDGET_SEC），"
+                      f"从「{stage}」起降级：跳过增强型步骤，用已有结果出卡")
+        return bool(self.exceeded)
+
+    @classmethod
+    def from_env(cls, warn: Callable[[str], None] = print) -> "Budget":
+        try:
+            sec = float(os.environ.get("EVENT_SCREEN_BUDGET_SEC", "1200"))
+        except ValueError:
+            sec = 1200.0
+        return cls(sec, warn=warn)
 
 
 # ---------- L1 快照 / L2 新浪 ----------
@@ -96,63 +133,26 @@ def _sina_constituents(label: str) -> List[dict]:
 
 
 # ---------- 事件主体 ----------
-POST_TDX_URL = f"http://127.0.0.1:{TDX_LOCAL_PORT}/"
 
 
 def _tdx_rpc(method: str, params: dict, timeout: int = 15) -> Optional[list]:
-    body = json.dumps({"id": 1, "method": method, "params": params}).encode()
-    req = subprocess.run(
-        ["curl", "-s", "--connect-timeout", "4", "-m", str(timeout),
-         "-X", "POST", POST_TDX_URL,
-         "-H", "Content-Type: application/json; charset=utf-8",
-         "-d", body], capture_output=True, timeout=timeout + 5)
-    if req.returncode != 0 or not req.stdout:
-        # 不吞错误（2026-12-22 教训：-X 后漏了 POST 让 URL 被吃，except None 吞了
-        # 一整晚，看起来像"隧道挂了"，实际是我自己的 curl 参数错）
-        print(f"  [tdx_rpc] curl rc={req.returncode} err={req.stderr.decode()[:100]}")
-        return None
-    try:
-        d = json.loads(req.stdout)
-        return (d.get("result") or {}).get("Value")
-    except Exception as e:
-        print(f"  [tdx_rpc] 回包非 JSON: {type(e).__name__} {req.stdout[:100]}")
-        return None
+    """转发给共用客户端。不吞错误由 `tdx_client.rpc` 保证
+    （2026-12-22 教训：curl `-X` 后漏 POST 被静默吞掉，一整晚看起来都像「隧道挂了」）。"""
+    return tdx_client.rpc(method, params, timeout=timeout)
 
 
 def _tunnel_ok() -> bool:
-    r = _tdx_rpc("get_sector_list", {"list_type": 0}, timeout=6)
-    return bool(r)
+    return tdx_client.ok(timeout=6)
 
 
-SSH_OPTS = ["-o", "ExitOnForwardFailure=yes",
-            "-o", "ConnectTimeout=8",
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]
+def _tunnel_ready(warn) -> bool:
+    """只**等** launchd 维护的隧道就绪，等不到就降级。
 
-
-def _tunnel_open() -> bool:
-    if _tunnel_ok():
-        return True
-    for attempt in (1, 2):
-        subprocess.run(["ssh", "-M", "-S", TDX_CTL, "-f", "-N", *SSH_OPTS,
-                        f"-L{TDX_LOCAL_PORT}:127.0.0.1:17709", "win11"],
-                       capture_output=True, timeout=30)
-        for _ in range(8):
-            if _tunnel_ok():
-                return True
-            time.sleep(0.5)
-        # 18709 被占但不应答 = 僵尸 master（实测 2026-12-22 18:23：TCP 半开，
-        # 无 ServerAlive 的 -N ssh 察觉不到，占着端口让新隧道绑不上）。杀掉重开。
-        r = subprocess.run(["lsof", "-ti", f"tcp:{TDX_LOCAL_PORT}"],
-                           capture_output=True, text=True, timeout=10)
-        for pid in (r.stdout or "").split():
-            subprocess.run(["kill", pid], capture_output=True, timeout=5)
-        subprocess.run(["rm", "-f", TDX_CTL], capture_output=True, timeout=5)
-    return False
-
-
-def _tunnel_close():
-    subprocess.run(["ssh", "-S", TDX_CTL, "-O", "exit", "win11"],
-                   capture_output=True, timeout=10)
+    这里刻意没有「起隧道」和「探测超时就 lsof kill 占端口进程」两件事：
+    探测超时不等于进程死亡（上位机被同步脚本打满时会慢过探针超时），
+    上一版据此杀进程，杀掉的可能是每日同步脚本**正在用的健康 master**。
+    """
+    return tdx_client.wait_ready(warn=warn)
 
 
 def locate_protagonists(names: List[str],
@@ -161,7 +161,7 @@ def locate_protagonists(names: List[str],
     names = [n for n in (names or []) if str(n).strip()]
     if not names:
         return []
-    if not _tdx_tunnel_open_safe(warn):
+    if not _tunnel_ready(warn):
         return []
     try:
         found = []
@@ -178,15 +178,9 @@ def locate_protagonists(names: List[str],
                 warn(f"事件主体 {kw} 无名字含关键词的匹配"
                      f"（候选: {[str(r.get('Name')) for r in rows[:3]]}）")
         return found
-    finally:
-        _tunnel_close()
-
-
-def _tdx_tunnel_open_safe(warn) -> bool:
-    if not _tunnel_open():
-        warn("TDX 隧道不可用（AM02/TdxW 离线？），事件主体定位跳过，不阻塞")
-        return False
-    return True
+    except Exception as exc:  # noqa: BLE001  主角定位是增强，失败不阻塞整轮
+        warn(f"事件主体定位失败，跳过（不阻塞）: {type(exc).__name__}: {str(exc)[:80]}")
+        return []
 
 
 # ---------- 板块挑选 ----------
@@ -249,7 +243,8 @@ def candidates_from_sina(boards: List[str], label_map: dict) -> List[dict]:
 def coarse_filter(event: dict, cands: List[dict], batch: int = 150, target: int = 60,
                   max_rounds: int = 3,
                   llm_json: Optional[Callable] = None,
-                  warn: Callable[[str], None] = print) -> List[dict]:
+                  warn: Callable[[str], None] = print,
+                  budget: Optional[Budget] = None) -> List[dict]:
     """多轮批量 LLM 粗筛，把候选收敛到 ≤ target。事件主体豁免；批失败 fail-open 整批保留。
 
     首版教训（2026-12-22 实跑 1586→1155，等于没筛）：指令写“宁保守保留”模型就真保守。
@@ -268,6 +263,9 @@ def coarse_filter(event: dict, cands: List[dict], batch: int = 150, target: int 
         per_batch = max(3, -(-target // n_batches))
         new_kept: List[dict] = []
         for i in range(0, len(kept), batch):
+            if budget and budget.over(f"粗筛 r{rnd}"):
+                new_kept.extend(kept[i:])     # fail-open：没处理的批整批保留，别凭空丢股票
+                break
             chunk = kept[i:i + batch]
             lines = [f"- {c['code']} {c['name']}｜板块:{'/'.join(c['boards'])}" for c in chunk]
             prompt = f"""事件：{event['event_summary']}（{event.get('direction', '')}）{theses}
@@ -292,7 +290,14 @@ def coarse_filter(event: dict, cands: List[dict], batch: int = 150, target: int 
             kept = new_kept
         else:
             warn("粗筛一轮后为空（fail-safe 保留上一轮）")
+        if budget and budget.exceeded:
             break
+    if budget and budget.exceeded and len(kept) > target * 3:
+        # 超预算且没收敛：不能把上千只丢给打分（那是几十批 LLM）。
+        # 截断按**命中相关板块的数量**降序——代码算得出的相关性信号，不靠模型再判一次
+        kept.sort(key=lambda c: -len(c.get("boards") or []))
+        warn(f"粗筛被时长预算截断 {len(kept)} → {target * 3}（按命中板块数排序保留）")
+        kept = kept[:target * 3]
     warn(f"粗筛 {len(cands)} → {len(kept)}（{rnd} 轮，目标 ≤{target}）")
     return kept
 
@@ -515,7 +520,8 @@ def composite_pick(pick: dict) -> dict:
 
 
 def score(event: dict, cands: List[dict], top: int = 5,
-          pool_cap: int = 60, warn: Callable[[str], None] = print) -> List[dict]:
+          pool_cap: int = 60, warn: Callable[[str], None] = print,
+          budget: Optional[Budget] = None) -> List[dict]:
     if len(cands) > pool_cap:
         warn(f"打分池 {len(cands)} > {pool_cap}（粗筛没收敛？）按池序截断")
     lines = []
@@ -552,6 +558,8 @@ def score(event: dict, cands: List[dict], top: int = 5,
     SAMPLES = 3
     runs, why_list = [], []
     for attempt in range(1, SAMPLES + 1):
+        if budget and runs and budget.over(f"第 {attempt} 次打分采样"):
+            break     # 至少有一次结果才敢省采样；一次都没有时必须打完
         try:
             out = chat_json(prompt, max_tokens=4000)
             if isinstance(out.get("picks"), list) and out["picks"]:
@@ -680,7 +688,8 @@ def deep_dive(event: dict, picks: List[dict], warn: Callable[[str], None] = prin
 
 def screen(event: dict, top: int = 5, min_cands: int = 8,
            warn: Callable[[str], None] = print) -> dict:
-    """对单个事件跑完段2。返回 {source, boards, picks, prots_missing}。"""
+    """对单个事件跑完段2。返回 {source, boards, picks, prots_missing, ...}。"""
+    budget = Budget.from_env(warn=warn)   # 时长预算：超了只砍增强型步骤，见 Budget 类
     prots = locate_protagonists(event.get("protagonists") or [], warn)
 
     l1 = load_concept_map(warn=warn)
@@ -710,13 +719,15 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
         by_code.setdefault(c["code"], c)
     cands = list(by_code.values())
 
-    cands = coarse_filter(event, cands, warn=warn)
+    cands = coarse_filter(event, cands, warn=warn, budget=budget)
     cands, misses = ground(cands, warn=warn)
     if misses > 15:
         warn(f"主营补拉 {misses} 次（THS 逐只 HTTP，正常范围）")
 
-    # 多打 3 只候补：估值/市值门槛剔掉的由后位补上，避免 5 只变 4 只
-    ranked, why_these = score(event, cands, top=top + 3, warn=warn)
+    # 多打几只候补：门槛剔掉的由后位补上，避免 5 只变 4 只。深度可配（EVENT_GATE_EXTRA，
+    # 默认 5）；前 top+extra 里剔掉超过 extra 只就凑不满，凑不满时卡片明说不静默缩水
+    extra = max(3, int(os.environ.get("EVENT_GATE_EXTRA", "5") or 5))
+    ranked, why_these = score(event, cands, top=top + extra, warn=warn, budget=budget)
     if not ranked and cands:
         raise EventLLMError("事件候选非空但打分结果为空")
 
@@ -726,6 +737,8 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
     # 全天事件链路反复重跑（每轮还要重烧 score 的 3 次采样）。
     val, gate_err = {}, ""
     try:
+        if budget.over("估值/市值门槛"):
+            raise BudgetSkip()
         from src.event.valuation import fetch_valuation, apply_to_picks
         val = fetch_valuation([p["code"] for p in ranked], warn=warn) or {}
         would_in = {p["code"] for p in ranked[:top]}
@@ -735,6 +748,8 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
         # 将来复盘「门槛放到 20 亿会漏掉谁」这条台账就答不上来）
         dropped_val = [dict(p) for p in ranked
                        if p.get("dropped_reason") and p["code"] in would_in]
+    except BudgetSkip:
+        val, picks, dropped_val = {}, ranked[:top], []
     except Exception as exc:  # noqa: BLE001
         gate_err = f"{type(exc).__name__}: {str(exc)[:120]}"
         warn(f"估值/市值门槛不可用，本轮不做剔除（标的全部保留）: {gate_err}")
@@ -757,7 +772,10 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
             "valuation_error": gate_err,
             "n_cands": len(cands),
             "why_these_stocks": why_these,
-            "deep_dive": deep_dive(event, picks, warn=warn),
+            "deep_dive": ({} if budget.over("深挖(环节/失效条件)")
+                          else deep_dive(event, picks, warn=warn)),
+            "budget_exceeded": budget.exceeded,
+            "gate_shortfall": max(0, top - len(picks)),
             "valuation": {k: v for k, v in val.items()
                           if k in {p["code"] for p in picks}},
             "dropped_valuation": dropped_val}

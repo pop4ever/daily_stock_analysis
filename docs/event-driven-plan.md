@@ -587,24 +587,50 @@ DATABASE_PATH=~/dsa-data/stock_analysis.db ~/dsa-venv/bin/python scripts/event_p
 被门槛剔掉的事件主体只出一行（带 `🎯事件主体`），不再写「见个股报告复核」
 ——`stock_codes` 只取 picks，落选主角根本没有个股报告。
 
-## 已知风险，本轮**没修**（附推荐修法，别再当新问题查）
+## 隧道接线（2026-12-23 已改成单点常驻）
 
-1. **ssh 隧道三方共管**：`scripts/sync_tdx_concepts.py`（launchd 17:00，finally 无条件关）、
-   `src/event/valuation.py`（起而不关）、`src/event/mapping.py`（`lsof -ti tcp:18709` 逐个 kill）
-   共用 18709，前两者还共用 `/tmp/tdx_concept_tunnel_ctl`。已实证的互杀路径：
-   valuation 起的无保活 master 在 win11 睡眠后成 TCP 半开僵尸 → 占着端口让次日 17:00
-   的 sync `ssh -M` 直接失败（sync 无杀僵尸逻辑）；探测超时 ≠ 进程死亡，
-   mapping 的 `lsof` kill 有可能杀掉 sync 正在用的健康 master。
-   **正解**：launchd 常驻 `com.homelab.tdx-tunnel`（`KeepAlive` + `ServerAlive`），
-   三个消费端退化为「只探测本地端口、谁都不起不杀不关」，并把重复的
-   `_tdx_rpc`/`fetch_tdx` 抽成 `src/event/tdx_client.py`。本轮只补了 ServerAlive 与
-   首败短路（止血，未拆雷）。
-2. **`screen()` 没有 wall-clock 预算**：估值段最坏 ~200s 不是问题（60min job 的 5%），
-   真正能超穿 job 上限的是 LLM 段——`coarse_filter` 理论最坏 3 轮 × 11 批 × 480s。
-   现在唯一兜底是 `timeout-minutes`，而 job 被杀意味着台账不落、marker 不写。
-   应给 `screen()` 加总预算（如 20min），超了带现有结果降级返回。
-3. **补位深度**：门槛候补只多取 `top+3`，前 8 名里剔 4 只以上就凑不满 5 只。
-   已在口径说明里承认，未加深。
-4. **akshare/EM 盘中是否写当日实时 bar** 未抓现行（凌晨闭市测不了）。
-   影响的是「无 `px_at_screen` 的老样本」；新样本一律有锚，不受影响。
-   开盘后跑一次 probe + `sqlite3` 查当日行即可定案。
+**18709 的 ssh 隧道由 launchd `com.homelab.tdx-tunnel` 独占维护**（`KeepAlive` +
+`ServerAliveInterval=15` + `ThrottleInterval=30`；安装物 `deploy/tdx-tunnel.plist`，
+装法 `bash deploy/tdx-tunnel-install.sh`，验收看脚本最后一行 `TQ Local 经隧道应答`）。
+
+三个消费端一律**只探测本地端口，不起、不杀、不关**：共用客户端
+`src/event/tdx_client.py`（零第三方依赖；`sync_tdx_concepts.py` 用 `importlib` 按文件
+路径加载它，避免包导入链把 llm/storage 拉进 `/usr/bin/python3`）。
+
+改这条是因为原先三方共管实测会互相打死：无保活的 master 在 win11 睡眠后成 TCP 半开僵尸
+占住 18709 → 次日 17:00 的板块同步 `ssh -M` 直接失败（sync 无杀僵尸逻辑）；
+而 `mapping` 拿「探测超时」当僵尸判据去 `lsof | kill`，可能杀掉 sync **正在用的健康 master**。
+探测超时 ≠ 进程死亡，这条判据本身不成立。
+
+- 停它：`launchctl bootout gui/$(id -u)/com.homelab.tdx-tunnel`（`KeepAlive=true` 是故意的，
+  直接 kill 进程 30s 内会被拉起来）
+- 改 plist 后要 `bootout` + `bootstrap`（`kickstart -k` **不重读**改过的 plist）
+- 等隧道的上限 `TDX_WAIT_SEC`（默认 8s，设置后是**硬上限**，覆盖调用方显式传的值——
+  否则测试里设 0 也会被 `tunnel_open(seconds=20)` 顶掉，"绿"得慢不是快）
+
+## 时长预算与补位深度（2026-12-23 加）
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `EVENT_SCREEN_BUDGET_SEC` | 1200 | `screen()` 总时长预算。**只闸增强型工作**：粗筛多出来的轮/批、多出来的打分采样、深挖、估值门槛。收敛型工作（粗筛本身、打分本身）跳过会让后面没法跑，所以不闸 |
+| `EVENT_GATE_EXTRA` | 5 | 门槛候补深度：打分取 `top + extra` 只，被市值/PE 门槛剔掉的由后位补上 |
+
+超预算时：粗筛 fail-open 保留未处理的批，再按**命中相关板块数**降序截断到 `target*3`
+（不能把上千只丢给打分）；打分至少保留 1 次采样（0 次就只能抛错，等于白跑）；
+深挖与估值门槛整段跳过。卡片会打 `⏱ 本轮超出时长预算（卡在「X」）…结果是偏保守的，
+不是「没有事件」`。**为什么必须有**：能超穿 CI `timeout-minutes` 的是 LLM 段
+（粗筛最坏 3 轮 × 11 批 × 单次 480s），而 job 被 kill 的代价是台账不落、marker 不写、
+这一轮 LLM 全白烧——带保守结果返回比被杀好得多。
+
+凑不满 `top` 只时卡片明说 `只凑到 N 只，缺 M 只（候补深度 EVENT_GATE_EXTRA 不够）`，
+不静默缩水。
+
+## 仍然没做的两件事
+
+1. **akshare/EM 盘中是否写当日实时 bar** 未抓现行（凌晨闭市测不了）。已经不需要"抓现行"
+   才能防它：新样本一律带 `px_at_screen` 不可变锚，不依赖当日 bar；而校准的
+   `suspect_bars()` 用可检测不变量（`created_at` 小时落在 09–15 且与 bar 同日）
+   把已污染的老样本点出来并单独计数。开盘后跑一次 probe + 查当日行可以顺带定案。
+2. **`screen()` 各阶段的分阶段预算**：现在只有一个总预算 + 阶段边界检查，
+   单个 LLM 调用内部（480s 含重试）不受控。真出事时最坏仍可能超预算几十秒。
+

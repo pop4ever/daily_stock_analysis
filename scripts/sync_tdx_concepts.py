@@ -32,7 +32,6 @@ OUT = os.path.join(REPO, "data", "concept_map.json")
 CFG = os.path.expanduser("~/.config/tdx-concept-sync.json")
 LOCAL_PORT = 18709
 SSH_HOST = "win11"
-CTL = "/tmp/tdx_concept_tunnel_ctl"
 STALE_DAYS = 7
 RPC_URL = f"http://127.0.0.1:{LOCAL_PORT}/"
 
@@ -42,34 +41,35 @@ def _log(msg: str):
 
 
 # ---------- 隧道 ----------
+def _load_tdx_client():
+    """按文件路径加载共用客户端：它零第三方依赖；走包导入会拉起 llm/storage 等重依赖，
+    而本脚本要能被 /usr/bin/python3（launchd）直接跑。"""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "tdx_client", os.path.join(REPO, "src", "event", "tdx_client.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+_TQ = _load_tdx_client()
+
+
 def tunnel_open() -> bool:
-    """已有活隧道就复用；否则 ssh -M -S 起 master。返回 18709 是否可用。"""
-    probe = ("curl -s --connect-timeout 3 -X POST http://127.0.0.1:%d/ "
-             "-H 'Content-Type: application/json; charset=utf-8' "
-             """-d '{"id":0,"method":"get_sector_list","params":{"list_type":0}}' """
-             "| head -c 40") % LOCAL_PORT
-    if subprocess.run(["bash", "-c", probe], capture_output=True, timeout=10).stdout.strip():
+    """只探测 18709：隧道归 launchd com.homelab.tdx-tunnel，本脚本不起也不关。
+
+    原先在这起 master，且 finally 无条件 `tunnel_close()`（注释自认"借用的也统一收线"），
+    会掐断别的消费端正在用的线；而起而不关的消费端留下的僵尸又让本脚本次日直接失败。
+    """
+    if _TQ.wait_ready(seconds=20, warn=_log, probe_timeout=4):
         return True
-    _log("开隧道…")
-    r = subprocess.run(
-        ["ssh", "-M", "-S", CTL, "-f", "-N",
-         "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=8",
-         "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
-         f"-L{LOCAL_PORT}:127.0.0.1:17709", SSH_HOST],
-        capture_output=True, text=True, timeout=30)
-    if r.returncode != 0:
-        _log(f"隧道失败: {r.stderr.strip()[:200]}")
-        return False
-    for _ in range(10):
-        if subprocess.run(["bash", "-c", probe], capture_output=True, timeout=10).stdout.strip():
-            return True
-        time.sleep(0.5)
+    _log(_TQ.hint())
     return False
 
 
 def tunnel_close():
-    subprocess.run(["ssh", "-S", CTL, "-O", "exit", SSH_HOST],
-                   capture_output=True, timeout=10)
+    """保留函数名（调用点 finally 还在），但什么都不做：生命周期不归本脚本。"""
+    return None
 
 
 # ---------- JSON-RPC ----------
@@ -121,7 +121,8 @@ def alert(msg: str):
 
 def sync() -> int:
     if not tunnel_open():
-        alert("ssh 隧道起不来（AM02 离线或 sshd 挂了？），今日快照未更新")
+        alert("TQ Local 不应答（launchd com.homelab.tdx-tunnel 或 win11 客户端离线？），"
+              "今日快照未更新")
         return 2
     owned_tunnel = True  # 本进程开的隧道，用完关掉；借用的也统一收线（下次同步重开）
     try:

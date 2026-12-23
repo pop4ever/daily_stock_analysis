@@ -19,15 +19,12 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import urllib.request
 from typing import Callable, Dict, List, Optional
 
-# ── 通达信 TQ Local（与 scripts/sync_tdx_concepts.py 共用 ssh master）──
-TDX_SSH_HOST = os.environ.get("TDX_SSH_HOST", "win11")
+# ── 通达信 TQ Local（本地端口由 launchd com.homelab.tdx-tunnel 常驻映射）──
+# 端口默认值与 src/event/tdx_client.py 同源（环境变量 TDX_LOCAL_PORT）
 TDX_LOCAL_PORT = int(os.environ.get("TDX_LOCAL_PORT", "18709"))
-TDX_REMOTE_PORT = int(os.environ.get("TDX_REMOTE_PORT", "17709"))
-TDX_CTL = os.environ.get("TDX_TUNNEL_CTL", "/tmp/tdx_concept_tunnel_ctl")
 TDX_URL = f"http://127.0.0.1:{TDX_LOCAL_PORT}/"
 # get_more_info 的字段清单（写死要的，别拉全 92 个字段）
 TDX_FIELDS = ["DynaPE", "StaticPE_TTM", "PB_MRQ", "DYRatio", "Zsz", "Ltsz",
@@ -85,29 +82,14 @@ def _num_key(p: Dict[str, Optional[float]], *keys) -> Optional[float]:
 
 # ── 主源：通达信 TQ Local ──
 def _tunnel_up() -> bool:
-    """复用已有 ssh master；没有就起一个。5s 内起不来当作不可用。"""
-    probe = (f"curl -s --connect-timeout 2 -X POST {TDX_URL} "
-             "-H 'Content-Type: application/json; charset=utf-8' "
-             '-d \'{"id":0,"method":"get_sector_list","params":{"list_type":0}}\' '
-             "| head -c 20")
-    try:
-        if subprocess.run(["bash", "-c", probe], capture_output=True,
-                          timeout=6).stdout.strip():
-            return True
-        subprocess.run(
-            ["ssh", "-M", "-S", TDX_CTL, "-f", "-N",
-             "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=5",
-             # ServerAlive 不是可选：这条 master 起完不关（复用给别的消费端），
-             # 没有保活参数时 win11 睡眠后会留一个 TCP 半开僵尸，下次 ssh -M 撞上
-             # 僵尸占的端口直接失败（mapping.py 里记录过 2026-12-22 的同类现象）。
-             "-o", "BatchMode=yes",
-             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
-             f"-L{TDX_LOCAL_PORT}:127.0.0.1:{TDX_REMOTE_PORT}", TDX_SSH_HOST],
-            capture_output=True, timeout=12)
-        return bool(subprocess.run(["bash", "-c", probe], capture_output=True,
-                                   timeout=6).stdout.strip())
-    except Exception:  # noqa: BLE001
-        return False
+    """只探测本地端口（隧道由 launchd com.homelab.tdx-tunnel 常驻维护）。
+
+    原先这里自己 `ssh -M` 起 master 且**从不关闭**：win11 睡眠后留一个 TCP 半开僵尸
+    占住 18709，次日 17:00 的板块同步 `ssh -M` 撞僵尸直接失败——而它没有杀僵尸的逻辑。
+    起/杀/关都不该在消费端里（见 src/event/tdx_client.py 顶部）。
+    """
+    from . import tdx_client
+    return tdx_client.wait_ready(seconds=6, probe_timeout=3)
 
 
 def fetch_tdx(codes: List[str], warn: Callable[[str], None] = lambda m: None) -> Dict[str, dict]:

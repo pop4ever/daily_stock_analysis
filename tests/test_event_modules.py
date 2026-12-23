@@ -906,10 +906,10 @@ def test_screen_fills_top_n_after_gate(monkeypatch):
     monkeypatch.setattr(Mp, "load_concept_map", lambda warn=None: (["PCB概念"], {}))
     monkeypatch.setattr(Mp, "pick_boards", lambda ev, menu, warn=None: ["PCB概念"])
     monkeypatch.setattr(Mp, "candidates_from_map", lambda boards, m: [dict(c) for c in cands])
-    monkeypatch.setattr(Mp, "coarse_filter", lambda ev, cs, warn=None: cs)
+    monkeypatch.setattr(Mp, "coarse_filter", lambda ev, cs, warn=None, **kw: cs)
     monkeypatch.setattr(Mp, "ground", lambda cs, warn=None: (cs, 0))
-    def fake_score(ev, cs, top=5, warn=None):
-        # 生产里 screen 传的是 top+3；这里必须回带 comp 的 ranked，模拟真实返回形状
+    def fake_score(ev, cs, top=5, warn=None, **kw):
+        # 生产里 screen 传 top+extra 与 budget；必须回带 comp 的 ranked（真实返回形状）
         return ranked[:top], "理由"
     monkeypatch.setattr(Mp, "score", fake_score)
     monkeypatch.setattr(Mp, "deep_dive", lambda ev, ps, warn=None: {})
@@ -1060,15 +1060,23 @@ def _mock_screen(monkeypatch, mcap_low=("600002", "600006"), val_raises=None,
     monkeypatch.setattr(Mp, "pick_boards", lambda ev, menu, warn=None: ["PCB概念"])
     monkeypatch.setattr(Mp, "candidates_from_map",
                         lambda boards, m: [dict(c) for c in cands])
-    monkeypatch.setattr(Mp, "coarse_filter", lambda ev, cs, warn=None: cs)
+    monkeypatch.setattr(Mp, "coarse_filter", lambda ev, cs, warn=None, **kw: cs)
     monkeypatch.setattr(Mp, "ground", lambda cs, warn=None: (cs, 0))
 
-    def fake_score(ev, cs, top=5, warn=None):
-        # 必须回带 comp/采样字段的 ranked：生产 screen() 传的是 top+3，
+    calls = {"deep_dive": [], "top": []}
+
+    def fake_score(ev, cs, top=5, warn=None, **kw):
+        # 必须回带 comp/采样字段的 ranked：生产 screen() 传 top+extra 与 budget，
         # 回薄对象会让断言通过、缺陷溜过（这个形状我在一轮里写错过两次）
+        calls["top"].append(top)
         return ranked[:top], "理由"
     monkeypatch.setattr(Mp, "score", fake_score)
-    monkeypatch.setattr(Mp, "deep_dive", lambda ev, ps, warn=None: {})
+
+    def fake_deep(ev, ps, warn=None):
+        calls["deep_dive"].append(1)
+        return {}
+    monkeypatch.setattr(Mp, "deep_dive", fake_deep)
+    _mock_screen.calls = calls          # 供断言：增强型步骤到底有没有被调用
 
     def fake_val(codes, warn=None):
         if val_raises:
@@ -1258,3 +1266,273 @@ def test_duplicate_code_within_one_sample_does_not_inflate_n(monkeypatch):
     a = [p for p in picks if p["code"] == "600000"][0]
     assert a["n_samples"] == 3 and a["n_runs"] == 3      # 不再是 4/3
     assert a["benefit_raw"] == [75.0, 80.0, 70.0]        # 第一次的 90/60 先取中位 75
+
+
+# ════════════════════════════════════════════════════════════════════
+# 隧道单点化（launchd com.homelab.tdx-tunnel）：消费端不起、不杀、不关
+# ════════════════════════════════════════════════════════════════════
+from src.event import tdx_client as TC  # noqa: E402
+
+
+def _forbid_subprocess(monkeypatch, mods):
+    """把 subprocess.run 换成记录器，返回调用列表——用于证明「压根没碰 ssh/kill」。"""
+    calls = []
+
+    def fake_run(argv, *a, **kw):
+        calls.append([str(x) for x in argv])
+
+        class R:
+            returncode = 1
+            stdout = b""
+            stderr = b""
+
+        return R()
+    for m in mods:
+        if hasattr(m, "subprocess"):
+            monkeypatch.setattr(m.subprocess, "run", fake_run)
+    return calls
+
+
+def test_no_consumer_spawns_or_kills_tunnels(monkeypatch):
+    import importlib.util
+    import src.event.mapping as Mp
+    import src.event.valuation as Val
+    from src.event import mapping as _m, valuation as _v
+    root = pathlib.Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "sync_tdx_probe", str(root / "scripts" / "sync_tdx_concepts.py"))
+    sync = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sync)
+
+    calls = _forbid_subprocess(monkeypatch, [Mp, Val, sync, TC])
+    monkeypatch.setenv("TDX_WAIT_SEC", "0")          # 探针直接失败，别在测试里等
+    monkeypatch.setattr(TC.urllib.request, "urlopen",
+                        lambda req, timeout=0: (_ for _ in ()).throw(OSError("down")))
+    warns = []
+    assert Mp._tunnel_ready(warns.append) is False
+    assert Val._tunnel_up() is False
+    assert sync.tunnel_open() is False
+    sync.tunnel_close()
+    flat = " ".join(" ".join(c) for c in calls)
+    for bad in ("ssh", "lsof", "kill"):
+        assert bad not in flat, f"消费端又去碰 {bad} 了：{calls}"
+
+
+def test_wait_ready_names_the_launchd_service(monkeypatch):
+    """降级时必须说出去哪儿修（launchd label），而不是只说「隧道挂了」。"""
+    monkeypatch.setenv("TDX_WAIT_SEC", "0")
+    monkeypatch.setattr(TC.urllib.request, "urlopen",
+                        lambda req, timeout=0: (_ for _ in ()).throw(OSError("down")))
+    msgs = []
+    assert TC.wait_ready(warn=msgs.append) is False
+    assert any("com.homelab.tdx-tunnel" in m for m in msgs), msgs
+
+
+def test_rpc_distinguishes_channel_failure_from_errorid(monkeypatch, capsys):
+    """「连不上」和「连上了但 TQ 报错」必须分开——混起来就会把参数 bug 当隧道故障查一整晚。"""
+    class R:
+        def __init__(self, body):
+            self._b = body
+
+        def read(self):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(TC.urllib.request, "urlopen",
+                        lambda req, timeout=0: R(json.dumps(
+                            {"result": {"ErrorId": "10", "Msg": "need download data"}}).encode()))
+    assert TC.rpc("get_more_info", {}) is None
+    out = capsys.readouterr().out
+    assert "ErrorId=10" in out and "need download data" in out
+
+    def boom(req, timeout=0):
+        raise OSError("Connection refused")
+    monkeypatch.setattr(TC.urllib.request, "urlopen", boom)
+    assert TC.rpc("get_more_info", {}) is None
+    assert "通道失败" in capsys.readouterr().out
+
+
+def test_launchd_plist_is_valid_and_owned():
+    """安装物也要有判据：plist 语法、label 一致、端口与消费端同源。"""
+    root = pathlib.Path(__file__).resolve().parents[1]
+    pl = (root / "deploy" / "tdx-tunnel.plist").read_text(encoding="utf-8")
+    assert "<string>com.homelab.tdx-tunnel</string>" in pl
+    assert TC.LABEL in pl
+    assert f"18709:127.0.0.1:{TC.REMOTE_PORT}" in pl      # 端口与客户端一致
+    assert "<key>ServerAliveInterval</key>" not in pl      # 走 -o 参数，不是 plist key
+    assert "-o</string><string>ServerAliveInterval=15" in pl
+    assert "<key>KeepAlive</key>" in pl and "<key>ThrottleInterval</key>" in pl
+
+
+# ════════════════════════════════════════════════════════════════════
+# 时长预算 / 补位深度
+# ════════════════════════════════════════════════════════════════════
+def test_budget_zero_skips_enrichment_but_still_returns_picks(monkeypatch):
+    """预算=0：增强型步骤（深挖、估值门槛）必须跳，但**票要照常出**、台账要能落。
+
+    job 被 timeout 杀掉 = 台账不落、marker 不写、这一轮 LLM 全白烧；
+    带保守结果返回比被杀好得多。
+    """
+    monkeypatch.setenv("EVENT_SCREEN_BUDGET_SEC", "0")
+    res = _mock_screen(monkeypatch)
+    assert len(res["picks"]) == 5
+    assert _mock_screen.calls["deep_dive"] == []          # 深挖被跳过
+    assert res["deep_dive"] == {}
+    assert res["budget_exceeded"]                          # 卡在哪个阶段要能查
+    md = event_context_markdown({"event": {"event_summary": "e"}, "screen": res})
+    assert "超出时长预算" in md
+    # 估值门槛也被跳 → 不该有被剔者，也不该假装成"门槛故障"
+    assert res["dropped_valuation"] == []
+    assert "估值/市值门槛不可用" not in md
+
+
+def test_ample_budget_runs_enrichment(monkeypatch):
+    monkeypatch.setenv("EVENT_SCREEN_BUDGET_SEC", "600")
+    res = _mock_screen(monkeypatch)
+    assert _mock_screen.calls["deep_dive"] == [1]
+    assert res["budget_exceeded"] == ""
+
+
+def test_gate_extra_is_configurable(monkeypatch):
+    """补位深度：score 要拿到 top+extra；默认 5，可配小到 3 省钱。"""
+    monkeypatch.setenv("EVENT_GATE_EXTRA", "3")
+    monkeypatch.setenv("EVENT_SCREEN_BUDGET_SEC", "600")
+    _mock_screen(monkeypatch)
+    assert _mock_screen.calls["top"] == [5 + 3]
+    monkeypatch.setenv("EVENT_GATE_EXTRA", "5")
+    _mock_screen(monkeypatch)
+    assert _mock_screen.calls["top"] == [5 + 5]
+
+
+def test_gate_shortfall_is_said_out_loud(monkeypatch):
+    """候补深度不够时不许静默缩水成 4 只——卡片要明说缺几只。"""
+    monkeypatch.setenv("EVENT_GATE_EXTRA", "3")
+    monkeypatch.setenv("EVENT_SCREEN_BUDGET_SEC", "600")
+    res = _mock_screen(monkeypatch, mcap_low=("600002", "600003", "600006", "600007"))
+    assert len(res["picks"]) == 4 and res["gate_shortfall"] == 1
+    md = event_context_markdown({"event": {"event_summary": "e"}, "screen": res})
+    assert "只凑到 4 只" in md and "EVENT_GATE_EXTRA" in md
+
+
+def test_coarse_filter_stops_batching_and_truncates_on_budget():
+    """粗筛是最能吃时间的阶段（3 轮 × 11 批）。预算过了：不再发 LLM，
+    按「命中板块数」截断，而不是把上千只丢给打分。"""
+    from src.event import mapping as Mp
+    cands = [{"code": f"6000{i:03d}", "name": f"股{i}",
+              "boards": ["A"] * (3 if i % 3 else 1)} for i in range(500)]
+    n_calls = []
+
+    def boom(p, m):
+        n_calls.append(1)
+        raise AssertionError("预算用完后不该再发 LLM")
+    b = Mp.Budget(0, warn=lambda m: None)
+    out = Mp.coarse_filter({"event_summary": "e"}, cands, target=60, llm_json=boom,
+                           warn=lambda m: None, budget=b)
+    assert n_calls == []
+    assert len(out) == 180                                   # target * 3
+    assert all(len(c["boards"]) == 3 for c in out[:60])      # 命中多的排前面
+
+
+def test_score_keeps_at_least_one_sample_under_budget(monkeypatch):
+    """省采样不能省到 0 次——一次都没有就只能抛错，等于白跑整轮。"""
+    from src.event import mapping as Mp
+    monkeypatch.setattr(Mp.time, "sleep", lambda s: None)
+    n = []
+
+    def fake(prompt, max_tokens=0):
+        n.append(1)
+        return {"picks": [{"code": "600000", "score": 80, "anchor": "主营A"}],
+                "why_these_stocks": "理由"}
+    monkeypatch.setattr(Mp, "chat_json", fake)
+    b = Mp.Budget(0, warn=lambda m: None)
+    cands = [{"code": "600000", "name": "甲", "main_business": "主营A", "boards": ["x"]}]
+    picks, _ = Mp.score({"event_summary": "e", "direction": "利好"}, cands, top=1,
+                        warn=lambda m: None, budget=b)
+    assert len(n) == 1                       # 打完第 1 次就不再打
+    assert picks and picks[0]["n_samples"] == 1
+
+
+def test_calibration_flags_intraday_partial_base_bar(tmp_path):
+    """基准/目标 K 线若是收盘前写进去的（UPSERT 的盘中半根），收益不可信，必须点名。
+
+    判据是可检测的不变量：created_at 的小时落在 09–15 且日期 == bar 自己的日期。
+    （真正抓现行要等盘中跑，但不用等也能把已污染的样本区分出来。）
+    """
+    rows = [{"run_date": "2026-12-01", "code": "600000", "name": "甲", "dropped": False,
+             "pe_ttm": 15.0, "chain": "桶A", "event_fp": "fp1"}]
+    jl = tmp_path / "picks.jsonl"
+    jl.write_text(_mk_ledger_lines(rows), encoding="utf-8")
+    db = tmp_path / "db.sqlite"
+    import sqlite3
+    con = sqlite3.connect(db)
+    con.execute("create table stock_daily (code text, date text, close real, "
+                "created_at text, updated_at text)")
+    # 12-02 这根是当天上午 10:30 写的（未收盘），12-03 是收盘后写的
+    con.execute("insert into stock_daily values ('600000','2026-12-02',11.0,"
+                "'2026-12-02 10:30:00','2026-12-02 10:30:00')")
+    con.execute("insert into stock_daily values ('600000','2026-12-03',12.0,"
+                "'2026-12-03 18:00:00','2026-12-03 18:00:00')")
+    con.commit(); con.close()
+    out = _run_calibration(tmp_path, ["--jsonl", str(jl), "--db", str(db), "--horizon", "1",
+                                      "--min-total", "1", "--min-n", "1"])
+    assert "盘中半根判据：1 条" in out.stdout and "这批收益不可信" in out.stdout
+    assert "| 桶A | 1 |" in out.stdout       # 仍然参与统计，但要带着警示看
+
+
+def test_calibration_clean_bars_do_not_get_flagged(tmp_path):
+    """判据不能一有 created_at 就报警——盘后写入是正常的，别把噪音当缺陷。"""
+    rows = [{"run_date": "2026-12-01", "code": "600000", "name": "甲", "dropped": False,
+             "pe_ttm": 15.0, "chain": "桶A", "event_fp": "fp1"}]
+    jl = tmp_path / "picks.jsonl"
+    jl.write_text(_mk_ledger_lines(rows), encoding="utf-8")
+    db = tmp_path / "db.sqlite"
+    import sqlite3
+    con = sqlite3.connect(db)
+    con.execute("create table stock_daily (code text, date text, close real, "
+                "created_at text, updated_at text)")
+    for d, c in [("2026-12-02", 11.0), ("2026-12-03", 12.0)]:
+        con.execute("insert into stock_daily values ('600000',?,?,"
+                    "'2026-12-05 18:00:00','2026-12-05 18:00:00')", (d, c))
+    con.commit(); con.close()
+    out = _run_calibration(tmp_path, ["--jsonl", str(jl), "--db", str(db), "--horizon", "1",
+                                      "--min-total", "1", "--min-n", "1"])
+    assert "盘中半根判据：0 条" in out.stdout and "收盘后写入" in out.stdout
+    assert "判据不可用" not in out.stdout      # 有列却没查到 ≠ 没法查
+
+
+def test_calibration_each_row_counted_once(tmp_path):
+    """回归钉：一条样本只许进桶一次（写过重复 append，n 直接翻倍而表看起来正常）。"""
+    rows = [{"run_date": "2026-12-01", "code": f"60000{i}", "name": f"股{i}",
+             "dropped": False, "pe_ttm": 15.0, "chain": "桶A", "event_fp": f"fp{i}"}
+            for i in range(4)]
+    jl = tmp_path / "picks.jsonl"
+    jl.write_text(_mk_ledger_lines(rows), encoding="utf-8")
+    db = tmp_path / "db.sqlite"
+    import sqlite3
+    con = sqlite3.connect(db)
+    con.execute("create table stock_daily (code text, date text, close real)")
+    for i in range(4):
+        for d, c in [("2026-12-02", 11.0), ("2026-12-03", 12.0)]:
+            con.execute("insert into stock_daily values (?,?,?)", (f"60000{i}", d, c))
+    con.commit(); con.close()
+    out = _run_calibration(tmp_path, ["--jsonl", str(jl), "--db", str(db), "--horizon", "1",
+                                      "--min-total", "1", "--min-n", "4"])
+    assert "| 桶A | 4 |" in out.stdout, out.stdout
+    assert "可判定 4 条" in out.stdout
+
+
+def test_calibration_says_when_judge_is_unavailable(tmp_path):
+    """老库没有 created_at 列 → 必须说「判据不可用」，不许用 0 条冒充干净。"""
+    rows = [{"run_date": "2026-12-01", "code": "600000", "name": "甲", "dropped": False,
+             "pe_ttm": 15.0, "chain": "桶A", "event_fp": "fp1"}]
+    jl = tmp_path / "picks.jsonl"
+    jl.write_text(_mk_ledger_lines(rows), encoding="utf-8")
+    db = _mk_db(tmp_path, "600000", [("2026-12-02", 11.0), ("2026-12-03", 12.0)])
+    out = _run_calibration(tmp_path, ["--jsonl", str(jl), "--db", str(db), "--horizon", "1",
+                                      "--min-total", "1", "--min-n", "1"])
+    assert "盘中半根判据不可用" in out.stdout and "这不是「查过、干净」" in out.stdout

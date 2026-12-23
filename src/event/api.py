@@ -290,6 +290,13 @@ def event_context_markdown(ctx: dict) -> str:
     # 原先写「见个股报告复核」是假话：stock_codes 只取 picks，落选主角根本没有报告
     for p in scr.get("prots_missing", []) or []:
         lines.append(f"⚠️ 事件主体 {p.get('name')}（{p.get('code')}）未进 Top-{len(scr.get('picks') or [])}，本轮不做个股分析")
+    if scr.get("budget_exceeded"):
+        lines.append(f"⏱ 本轮超出时长预算（卡在「{scr['budget_exceeded']}」），"
+                     f"其后的增强步骤（多轮粗筛/额外采样/深挖/估值门槛）被跳过——"
+                     f"结果是**偏保守**的，不是「没有事件」")
+    if scr.get("gate_shortfall"):
+        lines.append(f"⚠️ 门槛剔得太多：本轮只凑到 {len(scr.get('picks') or [])} 只，"
+                     f"缺 {scr['gate_shortfall']} 只（候补深度 EVENT_GATE_EXTRA 不够）")
     if scr.get("valuation_error"):
         lines.append(f"⚠️ 本轮估值/市值门槛不可用（{scr['valuation_error']}），"
                      f"标的未按市值筛选")
