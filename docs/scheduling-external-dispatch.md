@@ -21,7 +21,29 @@ GitHub 官方口径：*"When a public repository is forked, scheduled workflows 
 所以 `gh workflow enable` 不是解法（我一开始就差点把 active 当成"配置正确"，
 只核了 YAML 和 dispatch，没核 `--event schedule` 历史——"配置里写了"不等于"会触发"）。
 
-## 现在的机制
+## ⚠️ 2026-12-23 追加：主链路已改为 **mini 本机直跑**
+
+原因：GitHub 账号的 Actions 免费额度本月打满 → `gh workflow run` 回 422，整条链路黑；
+而这个 "runner" 本来就是这台 mini，GitHub 只提供了**定时 / checkout / 存 secrets** 三件事。
+本地化后三件都归位，并顺带消掉「`actions/checkout` 每轮清 untracked」这个老毛病。
+
+| 件 | 现在 | 状态 |
+|---|---|---|
+| 执行 | `deploy/dsa-event-local.sh` → launchd **`com.homelab.dsa-event-local`**（每小时第 7 分钟） | **主链路，已装** |
+| 配置 | `~/.config/dsa/env`（600）：原 Actions Variables + Secrets 的值 | 已建；**`FEISHU_WEBHOOK_SECRET` 待补**（机器人开了签名校验，缺它飞书回 `19021`） |
+| 库与台账 | `DATABASE_PATH=$HOME/.dsa-data/stock_analysis.db`（**和 runner 用同一个库**，K 线累积与 `event_picks.jsonl` 不断档） | 已验证 |
+| 失败判据 | ① 非零退出 → P1；② 日志出现 `19021` → P1；③ 距上次成功 >95 min → P1；恢复推 OK；**投递失败不置位** | 已实现 |
+| 外部 dispatch | `deploy/dsa-event-dispatch.sh` + `com.homelab.dsa-event-dispatch` | **已 bootout 停用**（配额回来后也别再开，避免与本地双跑双烧 LLM） |
+| `on.schedule` | 保留在 YAML 里不删 | 意图是真的，假的是 GitHub 对 fork 的行为 |
+
+本地化过程中我自己踩的两处（都靠"复跑真命令"才暴露，mock 一律抓不到）：
+- 加 timeout 分支时把 `if` 分支写成了 `main.py`（**丢了参数与重定向**）→ 冒烟测试实际跑成
+  **完整轮**（日志里是 MarketReview + full marker），且 `RUN_LOG` 压根没创建，
+  `19021` 那条报警因此静默。修法是把命令写成**一份数组**两分支共用，而不是两处各写一遍。
+
+## 旧的机制（外部 dispatch，已停用，保留备查）
+
+### 现在的机制
 
 | 件 | 位置 | 说明 |
 |---|---|---|

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.homelab.dsa-event-local</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/weidu/projects/dsa-fork/deploy/dsa-event-local.sh</string>
+  </array>
+
+  <!-- 每小时的第 7 分钟（省略 Hour = 每小时该分钟）。
+       保留非整点习惯，纯粹为了不和可能的 GitHub 侧任务撞在同一分钟。 -->
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Minute</key>
+    <integer>7</integer>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <false/>
+
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/weidu</string>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>/Users/weidu/.local/state/dsa-event-local/launchd.out</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/weidu/.local/state/dsa-event-local/launchd.err</string>
+</dict>
+</plist>
