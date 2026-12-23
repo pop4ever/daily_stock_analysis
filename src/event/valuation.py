@@ -144,6 +144,47 @@ def fetch_tdx(codes: List[str], warn: Callable[[str], None] = lambda m: None) ->
     return out
 
 
+def _asof(raw: str) -> str:
+    """腾讯时间戳 → YYYYMMDD。
+
+    实测两套口径：A 股 `20261223161455`、港/美 `2026-12-23 10:33:40`。
+    直接切前 8 位会把 `20261223` 和 `2026-12-` 两种东西一起塞进台账。
+    """
+    s = "".join(ch for ch in str(raw or "") if ch.isdigit())
+    return s[:8] if len(s) >= 8 else ""
+
+
+def parse_tx_line(tx: str, fields: List[str]) -> Optional[dict]:
+    """一行腾讯行情 → 估值 dict。**字段下标按市场取**。
+
+    提到模块层只为可测：埋在 HTTP 之后时测试只能验 `markets.tx_fields()` 这个**声明**，
+    把这里改回 A 股下标仍全绿 —— 假哨兵（"声明了"和"被用了"是两件事）。
+    """
+    from . import markets
+    mk = "hk" if tx.lower().startswith("hk") else ("us" if tx.lower().startswith("us") else "cn")
+    F = markets.tx_fields(mk)
+    if len(fields) <= F["total_mcap"] or not fields[F["price"]]:
+        return None
+    pb_idx = F["pb"]
+    return {
+        "pe_ttm": _f(fields[F["pe_ttm"]]),
+        "pe_dyn": None,
+        # 港/美股没有可靠 PB（那个位置是英文名）→ None。
+        # 不是 0、不是猜：pb_idx 为 None 时**连看都不看那个下标**。
+        "pb": _f(fields[pb_idx]) if pb_idx is not None else None,
+        "market": mk,
+        "dy_ratio": None,
+        "mcap_yi": _f(fields[F["total_mcap"]]),
+        "float_mcap_yi": _f(fields[F["float_mcap"]]),
+        "mainbiz": None,
+        # 选股当时的现价：落台账后不可变，是后验收益唯一稳定的基准锚
+        # （当日日 K 是 save_daily_data 的 UPSERT，盘中跑写进去的是未收盘半根）
+        "px": _f(fields[F["price"]]),
+        "asof": _asof(fields[F["time"]] if len(fields) > F["time"] else ""),
+        "src": "腾讯",
+    }
+
+
 # ── 备源：腾讯财经 ──
 def fetch_tencent(codes: List[str], warn: Callable[[str], None] = lambda m: None) -> Dict[str, dict]:
     out: Dict[str, dict] = {}
@@ -166,28 +207,10 @@ def fetch_tencent(codes: List[str], warn: Callable[[str], None] = lambda m: None
         head, payload = line.split("=", 1)
         tx = head.strip().split("_")[-1]
         f = payload.strip().strip('"').split("~")
-        from . import markets
-        mk = "hk" if tx.lower().startswith("hk") else ("us" if tx.lower().startswith("us") else "cn")
-        F = markets.tx_fields(mk)
-        if len(f) <= F["total_mcap"] or not f[F["price"]]:
+        row = parse_tx_line(tx, f)
+        if row is None:
             continue
-        pb_idx = F["pb"]
-        out[by_tx.get(tx, tx)] = {
-            "pe_ttm": _f(f[F["pe_ttm"]]),
-            "pe_dyn": None,
-            # 港/美股那个位置是英文名不是 PB → None（不是 0、不是猜）
-            "pb": _f(f[pb_idx]) if pb_idx is not None else None,
-            "market": mk,
-            "dy_ratio": None,
-            "mcap_yi": _f(f[F["total_mcap"]]),
-            "float_mcap_yi": _f(f[F["float_mcap"]]),
-            "mainbiz": None,
-            # 选股当时的现价：落台账后不可变，是后验收益唯一稳定的基准锚
-            # （当日日 K 是 save_daily_data 的 UPSERT，盘中跑写进去的是未收盘半根）
-            "px": _f(f[TX_PRICE]),
-            "asof": f[TX_TIME][:8] if len(f) > TX_TIME else "",
-            "src": "腾讯",
-        }
+        out[by_tx.get(tx, tx)] = row
     return out
 
 
