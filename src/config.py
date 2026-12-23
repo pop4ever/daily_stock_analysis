@@ -1642,6 +1642,9 @@ class Config:
 
     # Merge stock + market report into one notification (Issue #190)
     merge_email_notification: bool = False
+    # 个股卡片总开关（PUSH_STOCK_CARDS=0 整类抑制）。只想看事件卡时用：
+    # 事件卡与大盘复盘卡不受影响（判据是"viewmodel 带 stocks 字段"，见 notification）
+    push_stock_cards: bool = True
 
     # 消息长度限制（字节）- 超长自动分批发送
     feishu_max_bytes: int = 20000  # 飞书限制约 20KB，默认 20000 字节
@@ -2658,6 +2661,8 @@ class Config:
             report_history_compare_n=parse_env_int(os.getenv('REPORT_HISTORY_COMPARE_N'), 0, field_name='REPORT_HISTORY_COMPARE_N', minimum=0),
             analysis_delay=parse_env_float(os.getenv('ANALYSIS_DELAY'), 0.0, field_name='ANALYSIS_DELAY', minimum=0.0),
             merge_email_notification=os.getenv('MERGE_EMAIL_NOTIFICATION', 'false').lower() == 'true',
+            push_stock_cards=os.getenv('PUSH_STOCK_CARDS', 'true').strip().lower() not in (
+                '0', 'false', 'no', 'off'),
             feishu_max_bytes=parse_env_int(os.getenv('FEISHU_MAX_BYTES'), 20000, field_name='FEISHU_MAX_BYTES', minimum=1),
             feishu_send_as_file=os.getenv('FEISHU_SEND_AS_FILE', '').lower() in ('true', '1', 'yes'),
             wechat_max_bytes=wechat_max_bytes,

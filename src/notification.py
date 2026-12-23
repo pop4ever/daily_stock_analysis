@@ -341,6 +341,9 @@ class NotificationService(
         WechatSender.__init__(self, config)
         DingtalkSender.__init__(self, config)
 
+        # 个股卡开关：包住所有接受 viewmodel 的渠道入口（见方法内注释）
+        self._install_stock_card_gate()
+
         # 检测所有已配置的渠道
         self._available_channels = self._detect_all_channels()
         if self._extract_dingtalk_session_webhook() is not None:
@@ -3100,6 +3103,20 @@ class NotificationService(
         Returns:
             Structured dispatch diagnostics.
         """
+
+        # 个股卡可以整类关掉（`PUSH_STOCK_CARDS=0`）：只想看事件卡的时候用。
+        # 放在唯一发送漏斗里，而不是 pipeline 的 8 个调用点——漏一个就照发。
+        # success=True 是刻意的：抑制≠失败，否则调用方会当成推送失败去重试/告警，
+        # 而事件指纹已经记过，重试也只会空转。
+        if self._suppress_stock_cards(viewmodel):
+            _n = len(getattr(viewmodel, 'stocks', ()) or ())
+            logger.info("个股卡片已按 PUSH_STOCK_CARDS=0 抑制（%d 只不推送；"
+                        "本地报告与台账照常生成）", _n)
+            return NotificationDispatchResult(
+                dispatched=False, success=True, status="suppressed_stock_cards",
+                message=f"PUSH_STOCK_CARDS=0，{_n} 只个股卡片未推送",
+            )
+
         if viewmodel is not None and self._supports_viewmodel_kwarg(self.send_to_context):
             context_success = self.send_to_context(content, viewmodel=viewmodel)
         else:
@@ -3326,6 +3343,67 @@ class NotificationService(
             dispatch_kwargs["viewmodel"] = viewmodel
         result = self.send_with_results(content, **dispatch_kwargs)
         return bool(result.success)
+
+    def _suppress_stock_cards(self, viewmodel: Any) -> bool:
+        """个股卡是否该被抑制（`PUSH_STOCK_CARDS=0`）。
+
+        用 `self._config`——NotificationService 存的就是这个名字，
+        写成 `self.config` 会永远取到默认值 True（= 开关失效，实测踩过）。
+        老式子类/半构造实例可能连 _config 都没有，那种情况按"没这个开关"处理，
+        保持原行为，而不是抛错把推送整条打断。
+        """
+        if not self._is_stock_dashboard_viewmodel(viewmodel):
+            return False
+        cfg = getattr(self, '_config', None) or getattr(self, 'config', None)
+        if getattr(cfg, 'push_stock_cards', True):
+            return False
+        _n = len(getattr(viewmodel, 'stocks', ()) or ())
+        logger.info("个股卡片已按 PUSH_STOCK_CARDS=0 抑制（%d 只不推送；"
+                    "本地报告与事件台账照常生成）", _n)
+        return True
+
+    def _install_stock_card_gate(self) -> None:
+        """把所有接受 `viewmodel=` 的渠道入口包上守卫。
+
+        为什么不逐个 sender 改：渠道有 12 个 mixin（无共同基类），而 pipeline 既走
+        `send_with_results` 也**直接调** `notifier.send_to_feishu(...)`——只堵一个漏斗
+        会漏（实测漏过一次：`Card 2.0 chunk 1/5` 照样发出去）。这里按签名自动包，
+        以后新增渠道只要接受 viewmodel 就自动受管。
+
+        排除：`send_to_context`（交互式机器人的上下文，不是推送，抑制它等于让机器人
+        答不上来）；下划线开头的内部方法（由公开入口覆盖）。
+        """
+        import functools
+        import inspect
+
+        for name in dir(type(self)):
+            if name.startswith('_') or name == 'send_to_context':
+                continue
+            fn = getattr(type(self), name, None)
+            if not callable(fn):
+                continue
+            try:
+                if 'viewmodel' not in inspect.signature(fn).parameters:
+                    continue
+                bound = getattr(self, name)
+            except (TypeError, ValueError):
+                continue
+
+            def make(orig):
+                @functools.wraps(orig)      # 保留 __wrapped__，_supports_viewmodel_kwarg 的签名探测照常
+                def wrapped(*args, **kwargs):
+                    if self._suppress_stock_cards(kwargs.get('viewmodel')):
+                        return True        # 抑制≠失败：别让调用方去重试/告警
+                    return orig(*args, **kwargs)
+                return wrapped
+
+            setattr(self, name, make(bound))
+
+    @staticmethod
+    def _is_stock_dashboard_viewmodel(viewmodel: Any) -> bool:
+        """带 `stocks` 的才叫个股卡。事件卡是纯 markdown（viewmodel=None）、
+        大盘复盘卡没有 stocks 字段——两者都不该被个股开关牵连。"""
+        return viewmodel is not None and hasattr(viewmodel, "stocks")
 
     def save_report_to_file(
         self,
