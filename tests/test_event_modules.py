@@ -1811,3 +1811,31 @@ def test_finish_event_pushes_card_when_model_says_no_side(monkeypatch):
                             {"picks": [], "avoid": []}, warn=lambda m: None)
     assert ctx is not None, "判了'没法买'却什么都不说，用户以为系统没跑"
     assert "## ⚠️ 本轮无可买方向" in api.event_context_markdown(ctx)
+
+
+# ---------- 方向标签可复核（LLM 一次判断，没有校验就只能让它自己暴露矛盾） ----------
+
+def test_card_flags_direction_conflict():
+    ctx = _fake_ctx()
+    ctx["event"] = dict(ctx["event"], direction="利空")
+    ctx["screen"] = dict(ctx["screen"], picks=[dict(
+        ctx["screen"]["picks"][0], direction="利好", link_type="直接受益")])
+    md = event_context_markdown(ctx)
+    assert "方向与事件相反" in md
+    assert "别当利空股" in md
+
+
+def test_card_no_conflict_flag_when_directions_agree():
+    ctx = _fake_ctx()
+    ctx["event"] = dict(ctx["event"], direction="利好")
+    ctx["screen"] = dict(ctx["screen"], picks=[dict(
+        ctx["screen"]["picks"][0], direction="利好", link_type="直接受益")])
+    md = event_context_markdown(ctx)
+    assert "方向分歧" not in md and "方向与事件相反" not in md
+
+
+def test_push_log_carries_fingerprint():
+    """推送日志不带指纹 → 事后无法判断"这轮是不是老事件重推"（我 grep 6 轮全无指纹）。"""
+    import pathlib
+    src = pathlib.Path("main.py").read_text()
+    assert "事件卡片已单独推送" in src and "指纹=%s" in src

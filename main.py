@@ -1622,10 +1622,11 @@ def run_full_analysis(
                     ):
                         _news0 = (event_ctx['event'].get('news_items') or [{}])[0]
                         logger.info(
-                            "[event] 事件卡片已单独推送（先于个股仪表盘）｜%d bytes｜来源=%s｜标题=%s",
+                            "[event] 事件卡片已单独推送（先于个股仪表盘）｜%d bytes｜来源=%s｜标题=%s｜指纹=%s",
                             len(event_md.encode('utf-8')),
                             "/".join(_news0.get('sources', []) or ['-']),
                             str(_news0.get('title', '-'))[:60],
+                            event_fp or "-",
                         )
                         if event_fp:
                             mark_pushed(event_ctx['event'])

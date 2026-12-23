@@ -308,6 +308,13 @@ def event_context_markdown(ctx: dict) -> str:
         lines.append("")
         lines.append(f"- 路径：{p.get('link_type', '')}｜{p.get('direction', '')}{chain}{role}"
                      .rstrip("｜"))
+        # 方向可复核：事件级方向与这只票方向相反 = 它是「利空事件里的受益方」，
+        # 这类最值钱但必须说明白，别让读者以为标签打架没人管
+        _ev_dir, _p_dir = str(ev.get("direction", "") or ""), str(p.get("direction", "") or "")
+        if _ev_dir == "利空" and _p_dir == "利好":
+            lines.append("   - ⚠️ 方向与事件相反：事件整体利空，这只是受益方（别当利空股）")
+        elif _p_dir and _ev_dir and "多空分化" not in (_p_dir, _ev_dir) and _p_dir != _ev_dir:
+            lines.append(f"   - ⚠️ 方向分歧：事件判 {_ev_dir}，这只判 {_p_dir}")
         if parts:
             def _num(v):
                 f = float(v)
