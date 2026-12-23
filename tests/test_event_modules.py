@@ -2229,3 +2229,58 @@ def test_parse_tx_line_uses_market_field_map_end_to_end():
     assert us["asof"] == "20261223", "港/美时间戳要归一成 YYYYMMDD"
     assert cn["asof"] == "20261223", "A 股口径不变"
     assert hk["asof"] == "20261223"
+
+
+# ---------- 一眼版：方向优先 + 是否需人工（2026-12-24 版式要求） ----------
+
+def _pick(**kw):
+    base = {"name": "甲", "code": "600000", "direction": "利好", "link_type": "核心受益",
+            "comp": {"total": 80, "parts": {}, "no_evidence": False},
+            "n_samples": 3, "benefit_spread": 2.0, "dir_recheck": "利好"}
+    base.update(kw)
+    # dir_recheck 默认跟着 direction 走：否则改了 direction 就自动变成"复核不一致"，
+    # 各条规则测的就不是自己那一条了（我第一版就栽在这，"多空分歧"那条永远撞车）。
+    if "dir_recheck" not in kw:
+        base["dir_recheck"] = base["direction"] or "unknown"
+    return base
+
+
+def test_at_a_glance_puts_direction_before_relevance():
+    from src.event.api import event_context_markdown
+    ctx = _fake_ctx()
+    ctx["screen"] = dict(ctx["screen"], picks=[_pick(name="乙", code="000001")])
+    md = event_context_markdown(ctx)
+    head = md.split("## 📰")[0]                     # 只看一眼版那几行
+    i_dir, i_rel = head.index("✅利好"), head.index("关联")
+    assert i_dir < i_rel, "关联度还排在方向前面（用户 2026-12-24 要求方向优先）"
+    assert "关联 80" in head
+
+
+def test_human_review_rules_are_per_condition():
+    from src.event.api import human_review
+    assert human_review(_pick()) == ""                                    # 全干净
+    assert "复核不一致" in human_review(_pick(dir_recheck="利空"))
+    assert "未复核" in human_review(_pick(dir_recheck="unknown"))
+    assert "多空分歧" in human_review(_pick(direction="多空分化"))
+    assert "主营未验真" in human_review(_pick(comp={"total": 80, "no_evidence": True}))
+    assert "单次采样" in human_review(_pick(n_samples=1))
+    assert "位次不稳" in human_review(_pick(benefit_spread=30))
+
+
+def test_missing_direction_is_not_reported_as_neutral():
+    """方向缺失必须显式标出来，不能伪装成"中性"（把没判出来写成判过）。"""
+    from src.event.api import direction_label, human_review
+    assert direction_label({}) == "❓方向未判"
+    assert "方向缺失" in human_review(_pick(direction=""))
+    assert direction_label({"direction": "中性"}) == "⚪中性"
+
+
+def test_at_a_glance_shows_review_flag_only_when_needed():
+    from src.event.api import event_context_markdown
+    ctx = _fake_ctx()
+    ok = _pick(name="干净", code="600001")
+    bad = _pick(name="要人看", code="600002", dir_recheck="利空")
+    ctx["screen"] = dict(ctx["screen"], picks=[ok, bad])
+    head = event_context_markdown(ctx).split("## 📰")[0]
+    assert head.count("👤") == 1, f"需人工标记数不对：{head}"
+    assert "👤方向复核不一致" in head and "干净" in head

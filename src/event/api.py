@@ -201,6 +201,45 @@ def _val_line(p: dict) -> str:
     return "估值：" + "｜".join(parts) + tail
 
 
+DIR_LABEL = {"利好": "✅利好", "利空": "⛔利空", "中性": "⚪中性", "多空分化": "⚠️方向分歧"}
+# 采样极差超过这个值，5 只的相对位次在两次跑之间就可能互换（与详讲段"位次不稳"同口径）
+SPREAD_UNSTABLE = 15.0
+
+
+def direction_label(p: dict) -> str:
+    """方向标签。取不到方向时**不猜"中性"**——那是把"没判出来"伪装成"判过、是中性的"。"""
+    d = str(p.get("direction", "") or "").strip()
+    return DIR_LABEL.get(d, "❓方向未判")
+
+
+def human_review(p: dict) -> str:
+    """要不要人来看一眼。返回 "" = 不需要；否则返回短理由（同时进卡片与日志）。
+
+    规则放在模块层而不是渲染循环里，是为了能被直接测（判断埋在 f-string 里就测不到）。
+    每条都是"机器的把握不够"，不是"这只好不好"：
+    """
+    rc = str(p.get("dir_recheck", "") or "").strip()
+    d = str(p.get("direction", "") or "").strip()
+    if rc and rc != "unknown" and d and rc != d:
+        return "👤方向复核不一致"          # 复核是独立一次判断，不一致就必须有人裁决
+    if d not in DIR_LABEL:
+        # 方向本身没判出来 → 这才是根因。放在"未复核"之前：否则报的是"没复核"，
+        # 而真正的问题是"根本没判出方向"（优先级排错过一次，测试抓出来的）
+        return "👤方向缺失"
+    if rc == "unknown":
+        return "👤方向未复核"              # 没复核 ≠ 复核通过
+    if d == "多空分化":
+        return "👤事件多空分歧"
+    comp = p.get("comp") or {}
+    if comp.get("no_evidence"):
+        return "👤主营未验真"
+    if int(p.get("n_samples") or 1) < 2:
+        return "👤单次采样"
+    if float(p.get("benefit_spread") or 0) >= SPREAD_UNSTABLE:
+        return "👤位次不稳"
+    return ""
+
+
 def event_context_markdown(ctx: dict) -> str:
     """「事件驱动」报告块（推送头部 / artifact 存档共用）。
 
@@ -223,8 +262,13 @@ def event_context_markdown(ctx: dict) -> str:
             comp = p.get("comp") or {}
             score = round(comp.get("total", p.get("score", 0)) or 0)
             role = "　🎯事件主体" if p.get("event_role") == "事件主体" else ""
+            need = human_review(p)
+            need_txt = f"　{need}" if need else ""
+            # 顺序按用户 2026-12-24 要求：**方向**（能不能买）→ 要不要人工 → 关联度放最后
+            # （关联度是排序依据，不是结论；一开卡先看的是"这只现在是利好还是利空"）
             lines.append(f"- **{CIRCLED[i - 1] if i <= len(CIRCLED) else i} "
-                         f"{p.get('name', '')} {p.get('code', '')}　关联 {score}{role}**")
+                         f"{p.get('name', '')} {p.get('code', '')}"
+                         f"　{direction_label(p)}{need_txt}　关联 {score}{role}**")
         lines.append("")
 
     news_items = ev.get("news_items") or []
