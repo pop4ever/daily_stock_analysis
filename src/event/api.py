@@ -91,6 +91,9 @@ def run_event_probe(hours: int = 6, top: int = 5, max_ranks: int = 3,
     return None
 
 
+CIRCLED = list("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮")
+
+
 def _news_link_line(n: dict) -> str:
     """新闻原文链接行：多源各给一条；接口无链接的源（财联社）给检索兜底并标明是搜索。"""
     from .discovery import search_url
@@ -175,11 +178,27 @@ def _val_line(p: dict) -> str:
 def event_context_markdown(ctx: dict) -> str:
     """「事件驱动」报告块（推送头部 / artifact 存档共用）。
 
-    版式（2026-12-22 按用户要求定稿）：新闻原文 → 新闻分析 → 事件标的。
-    新闻必须带来源与时间，放在所有股票内容之前。
+    版式（2026-12-23 二次调整）：**一眼版名单**（开门见山）→ 新闻原文 → 新闻分析 →
+    逐只详讲（每只一个四级标题）。
+    2026-12-22 曾定稿「新闻放在所有股票内容之前」；2026-12-23 用户要求 5 只一开卡就显眼，
+    所以提到最前的是**名单本身**（一行一只，不含详讲），新闻原文仍紧随其后、
+    在所有**讲解**之前——两条要求不冲突，别把这段注释删掉。
     """
     ev, scr = ctx["event"], ctx["screen"]
     lines = ["# 🎯 事件驱动选股", ""]
+
+    # 一眼版：先说买了谁。卡很长（新闻原文在最前），不置顶就得翻到底才看见代码。
+    top_picks = scr.get("picks") or []
+    if top_picks:
+        lines.append("## 🎯 本轮标的（一眼版）")
+        lines.append("")
+        for i, p in enumerate(top_picks, 1):
+            comp = p.get("comp") or {}
+            score = round(comp.get("total", p.get("score", 0)) or 0)
+            role = "　🎯事件主体" if p.get("event_role") == "事件主体" else ""
+            lines.append(f"- **{CIRCLED[i - 1] if i <= len(CIRCLED) else i} "
+                         f"{p.get('name', '')} {p.get('code', '')}　关联 {score}{role}**")
+        lines.append("")
 
     news_items = ev.get("news_items") or []
     if news_items:
@@ -249,9 +268,16 @@ def event_context_markdown(ctx: dict) -> str:
         tg = tags.get(str(p.get("code", ""))) or {}
         chain = f"｜{tg['chain']}" if tg.get("chain") else ""
         role = f"·{tg['stage_role']}" if tg.get("stage_role") else ""
-        lines.append(f"{i}. {tag}**{p.get('name', '')}（{p.get('code', '')}）**"
-                     f" 关联 **{round(comp.get('total', p.get('score', 0)) or 0)}**"
-                     f"｜{p.get('link_type', '')}｜{p.get('direction', '')}{chain}{role}")
+        # 详讲里每只都要"跳得出来"：四级标题 + 前后留白（原来的 `1. **名**` 夹在
+        # 长段落之间，滚两屏就找不到这只从哪开始）
+        if lines and lines[-1] != "":
+            lines.append("")
+        mark = CIRCLED[i - 1] if i <= len(CIRCLED) else str(i)
+        lines.append(f"#### {mark} {p.get('name', '')}（{p.get('code', '')}）"
+                     f"｜关联 {round(comp.get('total', p.get('score', 0)) or 0)} {tag}".rstrip())
+        lines.append("")
+        lines.append(f"- 路径：{p.get('link_type', '')}｜{p.get('direction', '')}{chain}{role}"
+                     .rstrip("｜"))
         if parts:
             def _num(v):
                 f = float(v)

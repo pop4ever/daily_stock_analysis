@@ -216,7 +216,11 @@ def test_event_context_markdown_structure():
     assert "**事件**：揖斐电产能售罄" in md            # 规范化摘要进分析节
     assert "🎯事件主体" in md
     assert "鹏鼎控股（002938）" in md
-    assert "关联 **78**" in md                       # 显示合成分，不是模型单次分
+    assert "关联 78" in md                            # 显示合成分，不是模型单次分
+    # 2026-12-23 版式：5 只要开门见山（一眼版在新闻之前），详讲每只带四级标题
+    assert "## 🎯 本轮标的（一眼版）" in md
+    assert md.index("本轮标的（一眼版）") < md.index("## 📰 事件新闻")
+    assert "#### ① 鹏鼎控股（002938）" in md
     assert "构成：证据 20 + 主营核心度 13 + 环节受益 22 + 直接性 16" in md
     assert '证据："IC封装基板" 逐字命中主营首位' in md
     assert "受益分中位 74.0（3 次 85/72/74，极差 13，⚠️位次不稳）" in md
