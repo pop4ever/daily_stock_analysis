@@ -73,7 +73,13 @@ def build_records(event: dict, screen: dict, run_date: str = "") -> List[dict]:
                 # 事件属性（同一事件的多只共享，便于按事件聚类）
                 "event_summary": str(ev.get("event_summary", ""))[:120],
                 "category": ev.get("category", ""),
+                # 事件级方向（整条事件的定性）
                 "direction": ev.get("direction", ""),
+                # 每只票自己的方向：G1 硬闸判的是这个。以前只有事件级 → 台账答不了
+                # 「这只当时被判利空吗」
+                "p_direction": p.get("direction", ""),
+                # 卡片上那个「直接受损」；以前没落库（41/41 全 None）
+                "link_type": p.get("link_type", ""),
                 # 卡片上那个「直接受损」就是它；以前没落库 → 台账无法按方向复盘
                 "link_type": p.get("link_type", ""),
                 "priced_tier": ev.get("priced_tier", ""),

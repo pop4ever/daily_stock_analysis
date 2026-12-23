@@ -638,8 +638,27 @@ def score(event: dict, cands: List[dict], top: int = 5,
         avoid_out.extend(p for p in picks if is_victim(p))
     if avoid_out and len(avoid_out) + len(buy) != len(picks):
         warn("方向劈叉计数对不上（可买+避开 != 打分总数），按可买清单继续")
+    buy, victims = split_buy_avoid(picks)   # G1 硬闸
+    if avoid_out is not None:
+        avoid_out.extend(victims)
     why = next((w for w in why_list if w.strip()), "")[:600]
     return buy[:top], why
+
+
+def is_victim(p: dict) -> bool:
+    """受损方判定：利空方向 或 模型明说「直接受损」。
+
+    「多空分化」不算受损：方向本身有分歧，剔了会误杀；卡片另有标注。
+    """
+    return p.get("direction") == "利空" or p.get("link_type") == "直接受损"
+
+
+def split_buy_avoid(picks: List[dict]):
+    """(可买, 避开)，各自保持原排序。G1 硬闸的本体，单独成函数才测得动。"""
+    buy, avoid = [], []
+    for p in picks:
+        (avoid if is_victim(p) else buy).append(p)
+    return buy, avoid
 
 
 def sort_picks(picks: List[dict]) -> List[dict]:
@@ -789,6 +808,13 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
     prots_missing = [p for p in prots
                      if p["code"] not in picks_by_code and p["code"] not in dropped_codes]
     prots_dropped = [p for p in prots if p["code"] in dropped_codes]
+    # 第二道闸（纵深防御，且只有放这里才测得动）：以前只在 score 内有方向闸，
+    # 测试必须整体替换 score，于是「剔除」由假 score 代劳 → 生产闸失效测试照样绿
+    # （2026-12-23 变异 M1 实测：把 split 换成 picks,[] 仍然 96 passed 全绿）。
+    picks, extra_avoid = split_buy_avoid(picks)
+    have = {id(x) for x in avoid}
+    avoid.extend(x for x in extra_avoid if id(x) not in have)
+
     if avoid:
         warn(f"受损方不占买入位，转避开清单 {len(avoid)} 只："
              + "、".join(f"{a.get('name')}({a.get('code')})" for a in avoid[:6]))

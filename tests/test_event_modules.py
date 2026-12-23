@@ -1047,7 +1047,7 @@ def test_val_line_without_asof_or_partial_fields():
 
 # ---------- 评审回来的缺陷闭合（云端 critic/architect 各独立命中第一条）----------
 def _mock_screen(monkeypatch, mcap_low=("600002", "600006"), val_raises=None,
-                 n_cands=8, top=5):
+                 n_cands=8, top=5, victims=()):
     """搭一条可控的 screen：8 只候补、合成分递减、指定代码市值低于门槛。"""
     from src.event import mapping as Mp
     from src.event import valuation as Val
@@ -1073,6 +1073,11 @@ def _mock_screen(monkeypatch, mcap_low=("600002", "600006"), val_raises=None,
         # 必须回带 comp/采样字段的 ranked：生产 screen() 传 top+extra 与 budget，
         # 回薄对象会让断言通过、缺陷溜过（这个形状我在一轮里写错过两次）
         calls["top"].append(top)
+        # 假 score 只「标出受害者」，**不剔除**——剔除是被测行为，必须由生产的
+        # split_buy_avoid 完成；测试自己剔就等于替生产答题（M1 就是这么假绿的）
+        v = [dict(r) for r in ranked if r["code"] in victims]
+        if kw.get("avoid_out") is not None:
+            kw["avoid_out"].extend(v)
         return ranked[:top], "理由"
     monkeypatch.setattr(Mp, "score", fake_score)
 
@@ -1639,3 +1644,69 @@ def test_quantile_on_tiny_group_says_so_instead_of_faking_a_line():
         assert [p["code"] for p in kept] == ["1", "3"], "退化成绝对地板（5 亿 < 30 亿仍剔）"
     finally:
         os.environ.pop("EVENT_MCAP_QUANTILE", None)
+
+
+# ---------- 受损方不得占买入位（G1 硬闸）：用户抓到的设计缺陷 ----------
+
+def test_is_victim_edges():
+    """方向边界的每一条都对应一个真实误判，不是凑覆盖率。"""
+    from src.event.mapping import is_victim
+    assert is_victim({"direction": "利空"})                      # 卡片上那种
+    assert is_victim({"direction": "利好", "link_type": "直接受损"})   # 模型自相矛盾时从严
+    assert not is_victim({"direction": "多空分化"})                # 有分歧不算受损，剔了会误杀
+    assert not is_victim({"direction": "利好", "link_type": "核心受益"})
+    assert not is_victim({})                                      # 缺字段不等于受损
+
+
+def test_split_buy_avoid_keeps_order_and_total():
+    from src.event.mapping import split_buy_avoid
+    picks = [{"code": "a", "direction": "利好"}, {"code": "b", "direction": "利空"},
+             {"code": "c", "direction": "多空分化"}, {"code": "d", "link_type": "直接受损"}]
+    buy, avoid = split_buy_avoid(picks)
+    assert [p["code"] for p in buy] == ["a", "c"]
+    assert [p["code"] for p in avoid] == ["b", "d"]
+    assert len(buy) + len(avoid) == len(picks)                    # 不丢票
+    assert split_buy_avoid([]) == ([], [])
+
+
+def test_screen_wires_avoid_out_to_result_and_excludes_from_deep_dive(monkeypatch):
+    """接线测试：score 的 out 参数 → screen 返回值 → 且不进 deep_dive。
+
+    这条最容易坏：avoid 变量初始化位置错会 NameError（我今天就插错进 score() 一次），
+    而 fake_score 若忽略 out 参数，返回值永远是空清单，缺陷照样溜过。
+    """
+    res = _mock_screen(monkeypatch, victims=("600006",))
+    assert [a["code"] for a in res["avoid"]] == ["600006"]   # 由生产闸剔出，不是假 score
+    assert "600006" not in [p["code"] for p in res["picks"]]      # 不占买入位
+    deep_codes = [c for call in res.get("_deep_calls", []) for c in call]
+    assert "600006" not in deep_codes, deep_codes                 # 不烧 900s 个股分析
+
+
+def test_card_renders_no_side_and_avoid_list():
+    """事件只有受损侧：卡片必须明说「无可买方向」并把受损方放进避开清单。"""
+    ctx = _fake_ctx()
+    ctx["screen"] = dict(ctx["screen"], picks=[], avoid=[
+        {"name": "润泽科技", "code": "300442", "link_type": "直接受损",
+         "direction": "利空", "comp": {"total": 64.0}}])
+    md = event_context_markdown(ctx)
+    assert "## ⚠️ 本轮无可买方向" in md
+    assert "## ⛔ 同事件受损" in md
+    assert "不是买入建议" in md and "300442" in md and "64" in md
+    assert "本轮标的（一眼版）" not in md                            # 没票就别摆空名单
+    assert md.index("## ⚠️ 本轮无可买方向") < md.index("## ⛔ 同事件受损")
+    assert md.index("## ⛔ 同事件受损") < md.index("## 📐 分数口径")
+    assert "#### ① " not in md                                    # 空 picks 不该还有详讲
+
+
+def test_telemetry_records_link_type(tmp_path, monkeypatch):
+    """台账以前 link_type 全是 None（41/41）→ 答不了「当时推的是受益还是受损」。"""
+    from src.event.telemetry import build_records
+    screen = {"picks": [{"code": "300442", "name": "润泽科技", "direction": "利空",
+                         "link_type": "直接受损", "comp": {"total": 64},
+                         "benefit_median": 65, "benefit_spread": 1}],
+              "dropped_valuation": [], "boards": [], "source": "TDX快照"}
+    # 事件级=多空分化、这只票=利空：两个字段各归各，混成一个就没法复盘
+    rows = build_records({"event_summary": "e", "direction": "多空分化"}, screen)
+    assert rows and rows[0]["link_type"] == "直接受损"
+    assert rows[0]["p_direction"] == "利空"        # 每只票自己的方向
+    assert rows[0]["direction"] == "多空分化"       # 事件级方向不被覆盖
