@@ -104,7 +104,12 @@ jobs:
       - name: 事件模式预取 TDX 板块快照
         if: >-
           (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'event')
-          || (github.event_name == 'schedule' && github.event.schedule == '0 2-7 * * 1-5')
+          || github.event_name == 'schedule'
+          # 上面故意**不**再钉 `github.event.schedule == '<cron 字面量>'`：
+          # 那种写法把条件和 on.schedule 的字符串耦死，改 cron 忘了同步就会让这一步
+          # 永远为假（本仓 2026-12-23 就这么断过一次：cron 改成 '0 * * * *' 后
+          # 条件里还留着 '0 2-7 * * 1-5'）。tests/test_event_schedule_workflow_contract.py
+          # 有一条通用测试盯着：任何被钉住的 cron 都必须真实存在于 on.schedule。
         run: |
           SRC="$HOME/projects/dsa-fork/data/concept_map.json"
           mkdir -p data

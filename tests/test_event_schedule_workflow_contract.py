@@ -65,3 +65,37 @@ def test_concurrency_group_still_prevents_overlap():
     assert c.get("group"), "没有 concurrency group，两轮回同时会抢事件状态文件"
     assert c.get("cancel-in-progress") in (False, "false"), \
         "cancel-in-progress=true 会杀掉正在跑的分析，台账与 marker 都写不上"
+
+
+def test_no_condition_pins_a_cron_literal_that_is_not_scheduled() -> None:
+    """`github.event.schedule == '...'` 里的字面量必须真的出现在 on.schedule 里。
+
+    这类耦合是我自己造出来的：cron 从 '0 2-7 * * 1-5' 改成 '0 * * * *' 时没同步
+    步骤条件，于是那一步的条件永远为假——而 YAML 解析、dispatch 冒烟全都发现不了
+    （dispatch 走的是另一个分支）。通用规则比逐条人肉核对可靠。
+    """
+    import re
+
+    data = yaml.safe_load(WF.read_text(encoding='utf-8'))
+    scheduled = {
+        entry.get("cron")
+        for entry in (data.get(True) or data.get("on") or {}).get("schedule", [])
+        if isinstance(entry, dict)
+    }
+    # 只看真正的条件行：YAML 注释里也会提到这个写法（本文件就是这么解释历史的），
+    # 不剔除注释的话测试会被自己的说明文本绊倒（我第一版就红在这）。
+    code_lines = [ln.split("#", 1)[0] for ln in WF.read_text(encoding="utf-8").splitlines()]
+    pinned = set(re.findall(r"github\.event\.schedule\s*==\s*'([^']+)'", "\n".join(code_lines)))
+    assert pinned <= scheduled, (
+        f"条件里钉了未排班的 cron：{sorted(pinned - scheduled)}；on.schedule 实有 {sorted(scheduled)}。"
+        "要么删掉这个耦合，要么把 cron 加回 on.schedule。"
+    )
+
+
+def test_external_dispatch_can_take_the_event_path() -> None:
+    """fork 上 GitHub 不跑 schedule（实测 0 条），定时靠外部 `gh workflow run -f mode=event`
+    发起 —— 所以 event 相关步骤**必须**能被 workflow_dispatch 命中，否则外部触发是空转。
+    """
+    text = WF.read_text(encoding="utf-8")
+    assert "github.event.inputs.mode == 'event'" in text
+    assert "github.event_name == 'workflow_dispatch'" in text
