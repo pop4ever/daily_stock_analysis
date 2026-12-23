@@ -1075,10 +1075,14 @@ def _mock_screen(monkeypatch, mcap_low=("600002", "600006"), val_raises=None,
         calls["top"].append(top)
         # 假 score 只「标出受害者」，**不剔除**——剔除是被测行为，必须由生产的
         # split_buy_avoid 完成；测试自己剔就等于替生产答题（M1 就是这么假绿的）
-        v = [dict(r) for r in ranked if r["code"] in victims]
+        # 受害者要**带利空标记**混进返回值：这才是「受害者漏进清单」的真实形态，
+        # 第二道闸靠 is_victim 认它们。以前只塞 avoid_out、返回行无标记 →
+        # 生产闸认不出来，测试在干净树上就红（假阴性方向的错，同样是假测试）
+        marked = [dict(r, direction="利空", link_type="直接受损") if r["code"] in victims else r
+                  for r in ranked]
         if kw.get("avoid_out") is not None:
-            kw["avoid_out"].extend(v)
-        return ranked[:top], "理由"
+            kw["avoid_out"].extend([r for r in marked if r["code"] in victims])
+        return marked[:top], "理由"
     monkeypatch.setattr(Mp, "score", fake_score)
 
     def fake_deep(ev, ps, warn=None):
@@ -1675,11 +1679,12 @@ def test_screen_wires_avoid_out_to_result_and_excludes_from_deep_dive(monkeypatc
     这条最容易坏：avoid 变量初始化位置错会 NameError（我今天就插错进 score() 一次），
     而 fake_score 若忽略 out 参数，返回值永远是空清单，缺陷照样溜过。
     """
-    res = _mock_screen(monkeypatch, victims=("600006",))
-    assert [a["code"] for a in res["avoid"]] == ["600006"]   # 由生产闸剔出，不是假 score
-    assert "600006" not in [p["code"] for p in res["picks"]]      # 不占买入位
-    deep_codes = [c for call in res.get("_deep_calls", []) for c in call]
-    assert "600006" not in deep_codes, deep_codes                 # 不烧 900s 个股分析
+    # 受害者必须选**不受市值门槛影响**的代码：默认 mcap_low 含 600006，
+    # 拿它当受害者时「不在 picks」是市值门槛的功劳，必然真 → 方向闸拆掉测试照样绿（实测过）
+    res = _mock_screen(monkeypatch, victims=("600005",))
+    assert "600005" not in [p["code"] for p in res["picks"]], "受损方占了买入位"
+    assert "600005" in [a["code"] for a in res["avoid"]]
+    assert not any("600005" in str(c) for c in res.get("_deep_calls", [])), res.get("_deep_calls")
 
 
 def test_card_renders_no_side_and_avoid_list():
