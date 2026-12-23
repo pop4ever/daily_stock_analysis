@@ -1688,25 +1688,95 @@ def test_feishu_v2_fold_keeps_conclusion_and_risk_above_the_fold():
     assert "风险警报" in joined or "⚠" in joined
 
 
-def test_feishu_v2_urgent_risk_stock_expands_technicals():
-    """有紧急风险的那只：技术面面板默认展开（止损位/仓位纪律就在这些细节里）。"""
-    vm = None   # 见下方逐只构造
-    # 单只各建一张卡：技术面面板标题不含股票名（它是"这段是什么"不是"这是谁"），
-    # 要按股票分辨就得一只一张卡，别拿面板标题猜归属
-    panels = []
+def test_feishu_v2_urgent_risk_stock_also_folds_technicals():
+    """紧急风险股**也默认折**技术面（2026-12-23 用户要求）。
+
+    改前的规则是"出事股技术面强制展开"——实测它反而是最长的那张（26 行 vs 9 行），
+    等于"最想让人看的内容曝在最外面、其余全展开"。折回来但不能让"出事"被默默掉：
+    面板标题必须带 🔴。风险警报整块仍在折叠线以上（见另一条测试）。
+    """
+    out = []
     for s in (
         _sample_stock(code="600001", name="无害股", has_urgent_risk=False),
         _sample_stock(code="600002", name="出事股", has_urgent_risk=True),
     ):
-        one = build_feishu_cards_v2(_sample_dashboard(include_market=False, stocks=(s,)))
-        ps = _tech_panels(one)
+        cards = build_feishu_cards_v2(_sample_dashboard(include_market=False, stocks=(s,)))
+        ps = _tech_panels(cards)
         assert len(ps) == 1
-        panels.append((s.name, ps[0]))
-    assert len(panels) == 2
-    urgent = [p for n, p in panels if n == "出事股"]
-    harm = [p for n, p in panels if n == "无害股"]
-    assert len(urgent) == 1 and urgent[0]["expanded"] is True
-    assert len(harm) == 1 and harm[0]["expanded"] is False
+        out.append((s.name, ps[0]))
+    urgent = [p for n, p in out if n == "出事股"][0]
+    harm = [p for n, p in out if n == "无害股"][0]
+    assert urgent["expanded"] is False, "紧急风险股也被强制展开过——这条就是防它回潮"
+    assert harm["expanded"] is False
+    title = urgent["header"]["title"]["content"]
+    assert "🔴" in title, f"折叠了就得标出出事，标题: {title[:40]}"
+    assert "🔴" not in harm["header"]["title"]["content"]
+
+
+def _top_texts(card):
+    """折叠线**以上**可见的 markdown 文本（面板内不算——面板默认收起）。"""
+    return [str(e.get("content", "")) for e in card["body"]["elements"]
+            if e.get("tag") == "markdown"]
+
+
+def _panel_titles_and_bodies(card):
+    return [(str(e["header"]["title"]["content"]),
+             "\n".join(str(x.get("content", "")) for x in e.get("elements", [])),
+             e.get("expanded"))
+            for e in card["body"]["elements"] if e.get("tag") == "collapsible_panel"]
+
+
+def test_feishu_v2_risk_alerts_visible_above_fold_by_default():
+    """默认：风险警报在折叠线以上（止损/减仓提示不许被默认折没）。"""
+    s = _sample_stock(code="600010", name="风险股", has_urgent_risk=True)
+    card = build_feishu_cards_v2(_sample_dashboard(include_market=False, stocks=(s,)))[0]
+    risk_word = "风险警报"
+    assert any(risk_word in x for x in _top_texts(card)), "风险提示被默认折进了面板"
+    for _, body, _ in _panel_titles_and_bodies(card):
+        assert risk_word not in body
+
+
+def test_feishu_v2_fold_risk_env_switch_collapses_alerts(monkeypatch):
+    """`FEISHU_CARD_FOLD_RISK=1` → 风险警报变成带条数的折叠面板，且一条文字不丢。"""
+    s = _sample_stock(code="600011", name="风险股", has_urgent_risk=True)
+    vm = _sample_dashboard(include_market=False, stocks=(s,))
+    before = build_feishu_cards_v2(vm)[0]
+    monkeypatch.setenv("FEISHU_CARD_FOLD_RISK", "1")
+    after = build_feishu_cards_v2(vm)[0]
+
+    panels = _panel_titles_and_bodies(after)
+    risk_panels = [(ti, b, ex) for ti, b, ex in panels if "风险警报" in ti]
+    assert len(risk_panels) == 1, "开了开关却没有风险折叠面板"
+    title, body, expanded = risk_panels[0]
+    assert expanded is False and "2 条" in title, f"标题要带条数: {title[:40]}"
+    assert not any("风险警报" in x for x in _top_texts(after)), "顶层还留着风险条 = 折了个寂寞"
+    # 不丢内容：两边的全部文字（含面板内）必须一模一样
+    def all_text(c):
+        tops = _top_texts(c)
+        pans = [_b for _, _b, _ in _panel_titles_and_bodies(c)]
+        return sorted((tops + pans))
+    assert all_text(before) == all_text(after), "折叠挪动了内容——折叠只许挪位置，不许丢字"
+
+
+def test_feishu_v2_fold_reduces_above_fold_lines():
+    """折叠的真效果：折叠线以上的行数必须明显下降（不然"折了"是自我感觉）。"""
+    def n_lines(card):
+        n = 0
+        for e in card["body"]["elements"]:
+            if e.get("tag") == "collapsible_panel":
+                n += 1
+            elif e.get("content"):
+                n += len(str(e["content"]).split("\n"))
+            else:
+                n += 1
+        return n
+    s = _sample_stock(code="600012", name="样本股", has_urgent_risk=True)
+    vm = _sample_dashboard(include_market=False, stocks=(s,))
+    open_c = n_lines(build_feishu_cards_v2(vm, fold_tech=False)[0])
+    fold_c = n_lines(build_feishu_cards_v2(vm, fold_tech=True)[0])
+    both_c = n_lines(build_feishu_cards_v2(vm, fold_tech=True, fold_risk=True)[0])
+    assert fold_c <= open_c // 2, f"折叠只从 {open_c} 降到 {fold_c} 行，不算折"
+    assert both_c < fold_c, "折风险条应当再少几行"
 
 
 def test_feishu_v2_fold_loses_no_text():

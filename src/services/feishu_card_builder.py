@@ -146,6 +146,17 @@ def _fold_tech_default() -> bool:
         not in ("0", "false", "no", "off")
 
 
+def _fold_risk_default() -> bool:
+    """风险警报本身要不要也折起来（默认 **不**折）。
+
+    默认不折是安全取向：止损位/减仓提示在风险条里，一张“看起来什么都没说”的卡
+    比一张长的卡危险。要极短卡片就在环境里开 `FEISHU_CARD_FOLD_RISK=1`：
+    风险条会变成一个带条数的折叠面板，**文字一条不少**（有测试钉）。
+    """
+    return str(os.environ.get("FEISHU_CARD_FOLD_RISK", "0")).strip().lower() \
+        not in ("0", "false", "no", "off")
+
+
 def _ui(lang: str) -> Dict[str, str]:
     if lang == "en":
         return {
@@ -207,6 +218,7 @@ def _ui(lang: str) -> Dict[str, str]:
         }
     return {
         "risk_alerts": "风险警报",
+        "risk_fold_hint": "点开看逐条",
         "battle_levels": "作战点位",
         "position": "仓位与执行纪律",
         "attribution": "信号归因",
@@ -236,7 +248,7 @@ def _ui(lang: str) -> Dict[str, str]:
 
 
 def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: bool = False,
-                          fold_tech: bool = False) -> List[Dict[str, Any]]:
+                          fold_tech: bool = False, fold_risk: bool = False) -> List[Dict[str, Any]]:
     elems: List[Dict[str, Any]] = []
     tech_note = ""
 
@@ -272,7 +284,16 @@ def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: boo
         r_lines = [f"<font color='red'>**⚠ {ui['risk_alerts']}**</font>"]
         for r in risks:
             r_lines.append(f"• <font color='red'>{_esc_md(r)}</font>")
-        elems.append({"tag": "markdown", "content": "\n".join(r_lines)})
+        r_text = {"tag": "markdown", "content": "\n".join(r_lines)}
+        if fold_risk:
+            # 折叠不折没：条数写在标题上，逐条文字一条不少地放进面板
+            hint = ui.get("risk_fold_hint", "")
+            elems.append(_collapsible_panel(
+                f"⚠ {ui['risk_alerts']}（{len(risks)} 条）"
+                + (f" · {hint}" if hint else ""),
+                [r_text], expanded=False))
+        else:
+            elems.append(r_text)
 
     # 从这里到「信号归因」都是"点开才看"的技术面细节；折叠时整体收进一个面板。
     # 风险警报留在折叠线以上——折叠不许把风险提示折没。
@@ -363,9 +384,13 @@ def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: boo
         tech = elems[tech_split:]
         del elems[tech_split:]
         title = ui["tech_panel"] + (f"｜{tech_note}" if tech_note else "")
-        # 有紧急风险的那只保持展开：止损位/仓位纪律在这些细节里，出事的票不能藏
-        elems.append(_collapsible_panel(
-            title, tech, expanded=bool(getattr(s, "has_urgent_risk", False))))
+        # 2026-12-23 改：有紧急风险的也**默认折**（用户要求：只要技术面与作战计划
+        # 和展开详情这两块折起来）。原例外“出事股不折”会把最长的内容曝在卡上，
+        # 不但不折反而最长。不让“出事”被折叠默默掉：标题上加 🔴 与提示，
+        # 而**风险警报整块仍在折叠线以上**（止损/减仓提示不藏）。
+        if getattr(s, "has_urgent_risk", False):
+            title = "🔴 " + title
+        elems.append(_collapsible_panel(title, tech, expanded=False))
 
     detail_elems: List[Dict[str, Any]] = []
     if passed_items:
@@ -773,6 +798,7 @@ def build_feishu_cards_v2(
     max_card_bytes: int = 18_500,
     ensure_ascii_budget: bool = True,
     fold_tech: Optional[bool] = None,
+    fold_risk: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
     """Build one or more Feishu Card JSON 2.0 payloads from a report ViewModel.
 
@@ -788,6 +814,7 @@ def build_feishu_cards_v2(
     lang = str(getattr(viewmodel, "report_language", "zh") or "zh").strip().lower()
     ui = _ui(lang)
     fold_tech_on = _fold_tech_default() if fold_tech is None else bool(fold_tech)
+    fold_risk_on = _fold_risk_default() if fold_risk is None else bool(fold_risk)
     is_dashboard = hasattr(viewmodel, "stocks")
     models_text = ", ".join(
         escaped for m in (getattr(viewmodel, "models_used", ()) or ()) if (escaped := _esc_md(m).strip())
@@ -902,7 +929,7 @@ def build_feishu_cards_v2(
             subtitle=subtitle,
             template=tmpl,
             tags=tags,
-            elements=_build_stock_elements(s, ui, show_stock_heading=False, fold_tech=fold_tech_on),
+            elements=_build_stock_elements(s, ui, show_stock_heading=False, fold_tech=fold_tech_on, fold_risk=fold_risk_on),
             web_url=web_url,
             web_cta_label=ui["open_web"],
             footer=footer,
@@ -921,7 +948,7 @@ def build_feishu_cards_v2(
         if idx > 0:
             combined_elems.append({"tag": "hr"})
         combined_elems.extend(_build_stock_elements(s, ui, show_stock_heading=True,
-                                                    fold_tech=fold_tech_on))
+                                                    fold_tech=fold_tech_on, fold_risk=fold_risk_on))
 
     tmpl = "red" if (getattr(viewmodel, "sell_count", 0) or getattr(viewmodel, "alert_count", 0)) else (
         "green" if getattr(viewmodel, "buy_count", 0) else "orange"
@@ -955,7 +982,7 @@ def build_feishu_cards_v2(
             subtitle=f"{getattr(viewmodel, 'report_date', '')} · {s.current_price} {s.change_pct}".strip(" ·"),
             template=s_tmpl,
             tags=s_tags,
-            elements=_build_stock_elements(s, ui, show_stock_heading=False, fold_tech=fold_tech_on),
+            elements=_build_stock_elements(s, ui, show_stock_heading=False, fold_tech=fold_tech_on, fold_risk=fold_risk_on),
             web_url=web_url if idx == total else "",
             web_cta_label=ui["open_web"],
             footer=footer if idx == total else "",
