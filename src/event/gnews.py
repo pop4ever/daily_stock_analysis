@@ -23,6 +23,7 @@ import os
 import re
 import time
 import urllib.parse as P
+import html as _html
 import urllib.request as U
 from typing import Dict, List, Optional, Tuple
 
@@ -75,14 +76,34 @@ def feed_url(site: str, market: str, hours: Optional[int] = None) -> str:
     return ("https://news.google.com/rss/search?q=" + P.quote(q) + "&hl=en-US&gl=US&ceid=US:en")
 
 
+def clean_title(title: str, source: str) -> Tuple[str, bool]:
+    """返回 (干净标题, 是否退化)。
+
+    Google News 的 `<title>` 是拼接的「标题 - 站点名」。实测 hkej 整站 100 条里
+    **97 条只有「 - 站点名」**（`- 信報網站`×57、`- 《信報》數碼平台`×36、`- 信健康`×7）：
+    去尾后为空 → 那是**站点名不是新闻**。以前这类条目照进候选池、还被跨站去重悄悄吃掉，
+    于是 200 条报 99 条"重复"——**去重把一个解析层缺陷盖住了**。
+    """
+    tt = _html.unescape(str(title or "")).strip()      # 不 unescape 会把 "S&amp;P" 喂给模型
+    s = _html.unescape(str(source or "")).strip()
+    if s:
+        for suf in (f" - {s}", f"-{s}", f" – {s}", f" — {s}", f" {s}"):
+            if tt.endswith(suf):
+                tt = tt[: -len(suf)].strip(" -–—")
+                break
+    degenerate = (not tt) or tt.strip(" -–—·").lower() == s.strip(" -–—·").lower()
+    return tt, degenerate
+
+
 def parse_feed(xml: str) -> List[dict]:
     out = []
     for blk in _ITEM_RE.findall(xml or ""):
         d = {k: (r.search(blk).group(1).strip() if r.search(blk) else "") for k, r in _TAG_RE.items()}
         ts = email.utils.parsedate_to_datetime(d["pubDate"]) if d["pubDate"] else None
-        out.append({"title": d["title"], "link": d["link"],
-                    "ts": ts.timestamp() if ts else None,
-                    "src": d["source"] or "google-news"})
+        src = d["source"] or "google-news"
+        title, degen = clean_title(d["title"], src)
+        out.append({"title": title, "link": d["link"], "src": src,
+                    "ts": ts.timestamp() if ts else None, "degenerate": degen})
     return out
 
 
@@ -124,27 +145,37 @@ def fetch(market: str, warn=print, timeout: float = 20.0,
             per_site[site] = -1
             warn(f"[gnews] {site} 取数失败 → 记入 site_errors（不算「无新闻」）：{errs[site]}")
 
-    # 跨站点去重：Google News 同一事件常被 wsj/bloomberg/ft 各索引一条，
-    # 不去重会让"同题材灌水"从台账一路灌到校准的 n（本仓同类错误已犯过一次）。
-    #
-    # 🔴 键**不能截断**。上一版取归一化后前 80 字符，实跑 HK（scmp+hkej）
-    # 200 条里报了 99 条重复——SCMP 英文与信報中文之间不可能有 99 条真重复。
-    # 真相是信報每条标题都以「… - 《信報》數碼平台」结尾、Google 又把副标题拼在前面，
-    # 前 80 字符高度相同 → **看着像去重在工作，实际在静默删真新闻**，
-    # 而这正是最坏的一类 bug：丢数据的那一方永远不会抱怨。
-    seen, deduped, dup_n = set(), [], 0
+    # 退化标题（塌成站点名）单独计数：**不能**算进 dup_n，否则"解析层坏了"
+    # 会被读成"重复真多"，而真相是这条源当前不可用。
+    real, empty_title_n, per_site_empty = [], 0, {}
     for it in items:
+        if it.get("degenerate"):
+            empty_title_n += 1
+            per_site_empty[it.get("site", "?")] = per_site_empty.get(it.get("site", "?"), 0) + 1
+        else:
+            real.append(it)
+    items = real
+    for site, n in per_site_empty.items():
+        tot = per_site.get(site, 0)
+        if tot and n / tot >= float(os.environ.get("GNEWS_DEGENERATE_MAX", "0.5") or 0.5):
+            errs[site] = f"标题退化 {n}/{tot}（几乎全是站点名）→ 该源当前不可用，需换源"
+            warn(f"[gnews] {site} {errs[site]}")
+
+    # 跨站点去重：Google 会把同一事件在多站各索引一条，不去重会一路灌到校准的 n。
+    # 键用**清洗后的完整标题**（绝不截断）；同键保留**最新**那条，被丢的记进 also_seen
+    # ——丢数据的一方永远不会抱怨，所以要留痕。
+    seen, dup_n = {}, 0
+    for it in sorted(items, key=lambda x: x.get("ts") or 0, reverse=True):
         key = _norm_title(it.get("title") or "")
         if key and key in seen:
             dup_n += 1
+            seen[key].setdefault("also_seen", []).append(
+                {"site": it.get("site"), "link": it.get("link")})
             continue
-        seen.add(key)
-        deduped.append(it)
+        seen[key] = it
     raw_total = len(items)
-    items = deduped
+    items = list(seen.values())
     dup_rate = (dup_n / raw_total) if raw_total else 0.0
-    # 去重率闸：超过阈值不是"效果好"，而是**去重逻辑本身在误伤**。
-    # 静默丢新闻比留几条重复严重得多——重复只是多看一遍，丢了就永远不知道少过。
     thr = float(os.environ.get("GNEWS_DUP_RATE_MAX", "0.3") or 0.3)
     dup_suspicious = dup_rate > thr
     if dup_suspicious:
@@ -163,12 +194,33 @@ def fetch(market: str, warn=print, timeout: float = 20.0,
         else:
             stale_n += 1
     newest = max([i["ts"] for i in fresh if i.get("ts")], default=None)
-    stale = bool(newest is None) or (newest is not None and now - newest > maxage)
-    usable = len(errs) < max(1, len(per_site)) and (not stale or os.environ.get("GNEWS_ALLOW_STALE") == "1")
+    had_any = bool(raw_total or empty_title_n)
+    stale = bool(had_any and newest is None and (stale_n or empty_title_n))
+
+    # 显式 reason：调用方要能分辨「该报哪句人话」。把 全部站点失败 / 全部过期 /
+    # 真的没新闻 / 源退化 混成一个 usable 布尔，就一定会被读成"没事件"。
+    # 优先级：先判"整层没取到"，再判"取到了但没有可用条目"（过期/退化/真空），
+    # 最后才是"部分站点挂了但仍可用"。上一版把 errs 排在前面，
+    # 于是 hkej 整站标题退化被判成 partial → usable=True，等于把坏源当好源用。
+    if per_site and all(v == -1 for v in per_site.values()):
+        reason = "all_failed"
+    elif not fresh and empty_title_n:
+        reason = "degenerate_titles"
+    elif not fresh and stale_n:
+        reason = "all_stale"
+    elif not fresh:
+        reason = "zero_items"
+    elif errs:
+        reason = "partial"
+    else:
+        reason = "ok"
+    usable = reason in ("ok", "partial") and not (
+        stale and os.environ.get("GNEWS_ALLOW_STALE") != "1")
     return {"items": fresh, "per_site": per_site, "site_errors": errs,
             "stale_n": stale_n, "dup_n": dup_n, "dup_rate": round(dup_rate, 4),
+            "empty_title_n": empty_title_n, "per_site_empty": per_site_empty,
             "dup_suspicious": dup_suspicious, "stale": stale, "usable": usable,
-            "market": market}
+            "reason": reason, "market": market}
 
 
 def link_status(item: dict, timeout: float = 8.0) -> dict:
@@ -192,9 +244,13 @@ def link_status(item: dict, timeout: float = 8.0) -> dict:
             U.build_opener(*handlers).open(req, timeout=timeout)
         except U.HTTPError as e:      # 3xx 走到这里
             tgt = e.headers.get("Location", "") if e.headers else ""
-            if tgt:
+            # 实测：Google 那层会先跳回**自己**的 URL（只多 hl/en 参数）。
+            # 以前直接当 resolved 返回，语义是假的——等于卡片上写"已取到原文"。
+            if tgt and "news.google.com" not in P.urlsplit(tgt).netloc:
                 item["link_resolved"] = tgt
                 return item
+            item["link_unresolved"] = True
+            item["link_hops_to"] = tgt
         item["link_unresolved"] = True
     except Exception:  # noqa: BLE001
         item["link_unresolved"] = True

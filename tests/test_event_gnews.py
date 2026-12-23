@@ -172,3 +172,146 @@ def test_dup_rate_below_threshold_stays_quiet(monkeypatch):
     r = gnews.fetch("us", warn=msgs.append)
     assert r["dup_n"] == 1 and r["dup_rate"] == round(1 / 6, 4)
     assert r["dup_suspicious"] is False and not any("去重率" in m for m in msgs)
+
+
+# ---------- 云端审核（REFUTED）给的判据：逐条钉住 ----------
+
+def test_degenerate_headline_dropped():
+    """审核写的那条（对旧实现是红的）：塌成站点名的标题不是新闻。"""
+    titles = [" - 《信報》數碼平台"] * 5 + [" - 信報網站"] * 3
+    srcs = ["《信報》數碼平台"] * 5 + ["信報網站"] * 3
+    xml = ("<?xml?><rss><channel>" + "".join(
+        f"<item><title><![CDATA[{t}]]></title>"
+        f"<link>https://news.google.com/rss/articles/x{i}</link>"
+        f"<pubDate>{email.utils.formatdate(time.time()-600, usegmt=True)}</pubDate>"
+        f"<source>{s}</source></item>" for i, (t, s) in enumerate(zip(titles, srcs)))
+        + "</channel></rss>")
+    its = gnews.parse_feed(xml)
+    assert sum(1 for i in its if i["degenerate"]) == 8
+    assert all(i["title"] == "" for i in its if i["degenerate"])
+
+
+def test_degenerate_site_is_marked_unavailable_not_as_duplicates(monkeypatch):
+    """hkej 那种整站塌成站点名：要报「该源不可用」，不是报「重复很多」。"""
+    def feed(url, timeout):
+        xml = ("<?xml?><rss><channel>" + "".join(
+            f"<item><title><![CDATA[ - 信報網站]]></title>"
+            f"<link>https://news.google.com/rss/articles/x{i}</link>"
+            f"<pubDate>{email.utils.formatdate(time.time()-600, usegmt=True)}</pubDate>"
+            f"<source>信報網站</source></item>" for i in range(10)) + "</channel></rss>")
+        return xml
+    msgs = []
+    monkeypatch.setenv("GNEWS_SITES_HK", "hkej.com")
+    monkeypatch.setattr(gnews, "_fetch", feed)
+    r = gnews.fetch("hk", warn=msgs.append)
+    assert r["items"] == [] and r["dup_n"] == 0
+    assert r["empty_title_n"] == 10
+    assert r["reason"] == "degenerate_titles" and r["usable"] is False
+    assert "退化" in r["site_errors"].get("hkej.com", "")
+
+
+def test_titles_are_unescaped(monkeypatch):
+    """不 unescape 会把字面 `S&amp;P` 喂给模型（实测 wsj 抓到过 6 条）。"""
+    def feed(url, timeout):
+        return _xml(["S&amp;P 500 closes higher as &quot;chip&quot; stocks rally"])
+    monkeypatch.setattr(gnews, "_fetch", feed)
+    r = gnews.fetch("us", warn=lambda m: None)
+    assert r["items"][0]["title"] == 'S&P 500 closes higher as "chip" stocks rally'
+
+
+def test_real_shape_cross_site_titles_are_not_force_merged(monkeypatch):
+    """真实 feed 的标题各自带「 - WSJ」/「 - Bloomberg.com」后缀，措辞本就不同。
+
+    审核指出：原来那条跨站测试用"无后缀同标题"，现实中不存在 → 假哨兵。
+    """
+    def feed(url, timeout):
+        if "wsj" in url:
+            return _xml(["Nvidia says China chip orders resumed"])
+        return _xml(["Nvidia tells investors China chip orders have resumed"])
+    msgs = []
+    monkeypatch.setattr(gnews, "_fetch", feed)
+    r = gnews.fetch("us", warn=msgs.append)
+    assert len(r["items"]) == 2 and r["dup_n"] == 0
+
+
+def test_dup_keeps_freshest_and_records_also_seen(monkeypatch):
+    """去重必须留最新那条，被丢的留痕（丢数据的一方不会抱怨）。"""
+    def feed(url, timeout):
+        return _xml(["Fed splits on rate path", "Fed splits on rate path"], ago_min=[240, 5])
+    monkeypatch.setenv("GNEWS_SITES_US", "wsj.com")
+    monkeypatch.setattr(gnews, "_fetch", feed)
+    r = gnews.fetch("us", warn=lambda m: None)
+    assert len(r["items"]) == 1 and r["dup_n"] == 1
+    kept = r["items"][0]
+    assert (time.time() - kept["ts"]) < 60 * 60, "留下的不是最新那条（旧条吞了新鲜条）"
+    assert kept.get("also_seen"), "被合并的那条没留痕"
+
+
+def test_reason_distinguishes_all_failed_all_stale_zero_items(monkeypatch):
+    """调用方要能分辨该报哪句人话：不能全塞进一个 usable 布尔。"""
+    def boom(url, timeout):
+        raise OSError("down")
+    monkeypatch.setattr(gnews, "_fetch", boom)
+    assert gnews.fetch("us", warn=lambda m: None)["reason"] == "all_failed"
+
+    # 注意：feed 按 URL 缓存（默认 TTL 60~300s），所以换 mock 之前必须清 _CACHE，
+    # 否则拿到的是上一阶段的缓存（我第一版就在这条上红过一次——不是实现的错，
+    # 但说明 TTL 这层必须写进注释，否则每个新测试都会踩）。
+    gnews._CACHE.clear()
+
+    def old(url, timeout):
+        return _xml(["昨天的事"], ago_min=[400])
+    monkeypatch.setattr(gnews, "_fetch", old)
+    assert gnews.fetch("us", warn=lambda m: None)["reason"] == "all_stale"
+
+    gnews._CACHE.clear()
+
+    def empty(url, timeout):
+        return "<?xml?><rss><channel></channel></rss>"
+    monkeypatch.setattr(gnews, "_fetch", empty)
+    r = gnews.fetch("us", warn=lambda m: None)
+    assert r["reason"] == "zero_items" and r["usable"] is False
+
+
+def test_link_to_google_itself_is_not_resolved(monkeypatch):
+    """实测：Google 第一跳回自己域名（只多 hl/en）。旧实现当 resolved → 语义假。"""
+    import urllib.error as UE
+    import urllib.request as UR
+
+    class _H:
+        def __init__(self, loc):
+            self._l = loc
+
+        def get(self, k, default=None):
+            return self._l if k == "Location" else default
+
+    def fake_open(req, timeout=None):
+        raise UE.HTTPError(req.full_url, 302, "Found", _H(
+            "https://news.google.com/rss/articles/CBMi?hl=en-US&gl=US&ceid=US:en"), None)
+    monkeypatch.setattr(UR, "build_opener",
+                        lambda *a, **k: type("O", (), {"open": staticmethod(fake_open)}))
+    it = {"link": "https://news.google.com/rss/articles/CBMi"}
+    gnews.link_status(it, timeout=1)
+    assert it.get("link_unresolved") is True and "link_resolved" not in it
+    assert "news.google.com" in it.get("link_hops_to", "")
+
+
+def test_link_to_publisher_is_resolved(monkeypatch):
+    import urllib.error as UE
+    import urllib.request as UR
+
+    class _H:
+        def __init__(self, loc):
+            self._l = loc
+
+        def get(self, k, default=None):
+            return self._l if k == "Location" else default
+
+    def fake_open(req, timeout=None):
+        raise UE.HTTPError(req.full_url, 302, "Found",
+                           _H("https://www.wsj.com/markets/xyz"), None)
+    monkeypatch.setattr(UR, "build_opener",
+                        lambda *a, **k: type("O", (), {"open": staticmethod(fake_open)}))
+    it = {"link": "https://news.google.com/rss/articles/CBMi"}
+    gnews.link_status(it, timeout=1)
+    assert it.get("link_resolved") == "https://www.wsj.com/markets/xyz"
