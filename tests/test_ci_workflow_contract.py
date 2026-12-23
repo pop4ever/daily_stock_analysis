@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import glob as _glob_mod
 import os
 import shutil
 import subprocess
@@ -198,8 +199,14 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     )
     assert "grep -rlE --include='test_*.py'" in docs_test_step["run"]
     assert "tests/test_*.py" not in docs_test_step["run"]
+    # 意图：区分「没匹配到（正常跳过）」与「真出错（必须红）」。
+    # 早先实现只靠 grep 退出码，而 macOS BSD grep 带 --include 时把「目录不存在」
+    # 静默退 1（=和"没匹配"同码），于是真错误会被读成"今天没有契约测试"。
+    # 两道承重防线各有行为测试：-d/-r 前置（目录不存在）、grep_rc>1（不可读）。
     assert '"$grep_rc" -eq 1' in docs_test_step["run"]
-    assert '"$grep_rc" -ne 0' in docs_test_step["run"]
+    assert '"$grep_rc" -gt 1' in docs_test_step["run"]
+    assert '[ ! -d tests ]' in docs_test_step["run"]
+    assert '[ ! -r tests ]' in docs_test_step["run"]
     assert 'pytest -m "not network"' in docs_test_step["run"]
     assert backend_gate_job["needs"] == [
         "changes",
@@ -725,3 +732,80 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
     stage_run = merge_steps[idx_stage]["run"]
     assert ":latest" not in stage_run
     assert "release_tag" not in stage_run
+
+
+BASH4_ONLY = (
+    # (正则, 说明)。macOS 自带 /bin/bash 是 3.2；self-hosted runner 也是 macOS，
+    # 所以这些构造在 CI 与本地契约测试里都炸（实测：mapfile → command not found, rc=127）。
+    (r'\bmapfile\b', 'mapfile 是 bash 4+'),
+    (r'\breadarray\b', 'readarray 是 bash 4+'),
+    (r'\bdeclare\s+-A\b', '关联数组是 bash 4+'),
+    (r'\blocal\s+-A\b', '关联数组是 bash 4+'),
+    (r'\$\{[A-Za-z_][A-Za-z0-9_]*,,\}', '${VAR,,} 小写展开是 bash 4+'),
+    (r'\$\{[A-Za-z_][A-Za-z0-9_]*\^\^\}', '${VAR^^} 大写展开是 bash 4+'),
+)
+
+
+@pytest.mark.parametrize("wf_path", sorted(_glob_mod.glob(".github/workflows/*.yml")))
+def test_no_bash4_only_constructs_in_workflow_run_blocks(wf_path: str) -> None:
+    """workflow 内联脚本必须能在 bash 3.2 上跑（macOS 自带版本）。
+
+    这条是 B1 的泛化：`mapfile` 那次如果不是契约测试把它抠出来在本地跑，
+    只会在 ubuntu runner 上一直"绿"，而 mac 开发机/本地复现全是坑。
+    """
+    import re as _re
+
+    assert _glob_mod.glob(".github/workflows/*.yml"), "glob 没匹配到 workflow——这条测试会假绿"
+    offenders: list[str] = []
+    for path in (wf_path,):   # 只扫本参数对应的文件（否则每个参数都报同一处，红噪掩盖真凶）
+        for job in _workflow(path).get("jobs", {}).values():
+            for step in job.get("steps", []) or []:
+                body = step.get("run")
+                if not isinstance(body, str):
+                    continue
+                for lineno, line in enumerate(body.splitlines(), 1):
+                    code = line.split("#", 1)[0]  # 注释里提到不算违规（daily 里就是注释）
+                    for pat, why in BASH4_ONLY:
+                        if _re.search(pat, code):
+                            offenders.append(f"{path}:{step.get('name')}:{lineno}: {why} → {line.strip()}")
+    assert not offenders, "这些内联脚本用了 bash4 专有构造：\n" + "\n".join(offenders)
+
+
+def test_docs_contract_tests_step_fails_when_tests_dir_is_unreadable(tmp_path: Path) -> None:
+    """`tests/` 存在但不可读：BSD grep（macOS）带 --include 会把它**静默当成无匹配退 1**，
+    GNU grep 退 2。只靠 grep 退出码区分"没匹配/真出错"在 macOS 上会把真错误读成
+    "今天没有契约测试"，于是这道闸门静默放行。
+
+    咬的是 grep_rc>1 分支：把 `-gt 1` 退回旧的 `-ne 0`+skip 顺序、或整段删掉，本条必须红。
+    """
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("Bash is required")
+    if os.geteuid() == 0:
+        pytest.skip("root 无视权限位，造不出不可读目录")
+
+    docs_job = _workflow(".github/workflows/ci.yml")["jobs"]["docs-contract-tests"]
+    step = next(s for s in docs_job["steps"] if s.get("name") == "✅ Docs and fixture contract tests")
+    tdir = tmp_path / "tests"
+    tdir.mkdir()
+    (tdir / "test_x.py").write_text("DOCS_REF = 'docs/guide.md'\n", encoding="utf-8")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_py = fake_bin / "python"
+    fake_py.write_text("#!/usr/bin/env bash\necho 'UNEXPECTED_PYTEST_CALL' >&2\nexit 99\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    tdir.chmod(0o000)
+    try:
+        res = subprocess.run(
+            [bash, "-euo", "pipefail", "-c", step["run"]],
+            cwd=tmp_path, env=os.environ | {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+            capture_output=True, text=True, timeout=60,
+        )
+    finally:
+        tdir.chmod(0o755)
+
+    assert res.returncode >= 2, (
+        f"不可读的 tests/ 必须让闸门失败，实际 rc={res.returncode} stdout={res.stdout!r} stderr={res.stderr!r}"
+    )
+    assert "Failed to discover docs/fixture contract tests" in res.stderr
+    assert "UNEXPECTED_PYTEST_CALL" not in res.stderr
