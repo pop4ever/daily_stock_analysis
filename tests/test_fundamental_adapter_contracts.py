@@ -157,6 +157,71 @@ def test_capital_flow_reports_request_errors_and_honors_supplement(monkeypatch, 
     ]
 
 
+
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch):
+    """本模块**全部**用例必须离线：任何真网络调用直接报错并说清原因。
+
+    为什么必须有这道闸（2026-12-23 实测教训）：钉 akshare==1.20.37 之后，它的请求
+    边界从 requests.get 移进了 akshare.utils.http.request（内部调 requests.request），
+    于是 monkeypatch.setattr(requests, "get", ...) **完全拦不到**，真请求漏到东财，
+    表现为 RemoteDisconnected / Push2RateLimitError，且 calls 恒空。
+    5 条测试连续几天以"本机网络问题"的面貌红掉，把"钉版破坏了离线拦截"这个真缺陷
+    掩埋成了环境噪音。有了这道闸，边界再挪就是明确报错，不再伪装成网络故障。
+    """
+    import requests
+
+    def _blocked(self, method, url, **kwargs):
+        raise RuntimeError(
+            f"离线测试边界被穿透：试图真连 {url}。"
+            "说明 akshare 的 HTTP 拦截点没对上——用 _patch_http_boundary() 对准新边界。"
+        )
+
+    monkeypatch.setattr(requests.Session, "request", _blocked)
+
+
+def _resp(payload: dict, status_code: int = 200):
+    """伪装 akshare 1.20.37 实际会拿到的响应形状。
+
+    不能只给 json()：该版本的 akshare.utils.http.request 会先过
+    _raise_if_dce_blocked(url, response) → 读 response.status_code，
+    薄对象会以 AttributeError 的面貌失败（我第一版就栽在这）。
+    """
+    import json as _json
+
+    body = _json.dumps(payload)
+    return SimpleNamespace(
+        json=lambda: payload,
+        text=body,
+        content=body.encode("utf-8"),
+        status_code=status_code,
+        reason="OK",
+        headers={"Content-Type": "application/json"},
+        raise_for_status=lambda: None,
+    )
+
+
+def _patch_http_boundary(monkeypatch, get):
+    """把 HTTP 边界换成 get(url, params, **kw)。
+
+    打的是 requests.Session.request —— 这是所有 requests 用法（requests.get /
+    requests.request / akshare.utils.http.request）的最终汇聚点。
+    先试过 patch akshare.utils.http.request 与 requests.get，都不够：
+    同一个模块里不同接口走不同 alias/入口，patch 模块函数只拦住一部分
+    （实测一条拦住、一条 calls 恒空）。钉在 Session.request 上，
+    akshare 以后再往哪挪都还在网里。
+    """
+    import requests
+
+    def _intercept(self, method, url, params=None, **kwargs):
+        # params 必须按关键字传：两种 handler 形状都要吃下
+        #   def get(url, params, **kw)        —— 位置参数也能被关键字绑定
+        #   def stop_at_http(url, **kw)       —— 只从 kwargs 里取 params
+        return get(url, params=params or {}, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "request", _intercept)
+
+
 def test_capital_flow_real_akshare_request_uses_shenzhen_security(monkeypatch):
     import akshare as ak
     import requests
@@ -165,12 +230,12 @@ def test_capital_flow_real_akshare_request_uses_shenzhen_security(monkeypatch):
 
     def get(url, params, **kwargs):
         calls.append(params["secid"])
-        return SimpleNamespace(json=lambda: {"data": {"klines": [
+        return _resp({"data": {"klines": [
             "2026-09-28,10,0,0,0,0,1,0,0,0,0,12,0,0,0",
             "2026-09-30,-20,0,0,0,0,-2,0,0,0,0,12,0,0,0",
         ]}})
 
-    monkeypatch.setattr(requests, "get", get)
+    _patch_http_boundary(monkeypatch, get)
     monkeypatch.setattr(ak, "stock_sector_fund_flow_rank", lambda: pd.DataFrame())
     result = AkshareFundamentalAdapter().get_capital_flow("000001")
     assert calls == ["0.000001"]
@@ -202,11 +267,11 @@ def test_capital_flow_real_akshare_missing_sector_amounts_reach_manager_and_agen
                 "f204": "股票A", "f205": "600519", "f206": 1,
             }
             data = {"total": 1, "diff": [row]}
-        return SimpleNamespace(json=lambda: {"data": data})
+        return _resp({"data": data})
 
     # Keep both AkShare implementations and the adapter/manager execution real;
     # replace only their HTTP boundary and runtime configuration.
-    monkeypatch.setattr(requests, "get", get)
+    _patch_http_boundary(monkeypatch, get)
     sector_df = ak.stock_sector_fund_flow_rank()
     assert sector_df["今日主力净流入-净额"].isna().all()
     calls.clear()
@@ -273,10 +338,10 @@ def test_capital_flow_real_akshare_empty_payloads_report_partial_and_do_not_clai
 
     def get(url, params, **kwargs):
         if "secid" in params:
-            return SimpleNamespace(json=lambda: {"data": {"klines": stock_klines}})
-        return SimpleNamespace(json=lambda: {"data": {"total": sector_total, "diff": sector_diff}})
+            return _resp({"data": {"klines": stock_klines}})
+        return _resp({"data": {"total": sector_total, "diff": sector_diff}})
 
-    monkeypatch.setattr(requests, "get", get)
+    _patch_http_boundary(monkeypatch, get)
     cfg = SimpleNamespace(
         enable_fundamental_pipeline=True,
         fundamental_cache_ttl_seconds=0,
@@ -436,7 +501,7 @@ def test_installed_akshare_receives_valid_parameters_at_http_boundary(monkeypatc
         calls.append((url, dict(kwargs.get("params", {}))))
         raise RuntimeError("offline transport boundary")
 
-    monkeypatch.setattr(requests, "get", stop_at_http)
+    _patch_http_boundary(monkeypatch, stop_at_http)
     for name in (
         "stock_financial_abstract", "stock_financial_analysis_indicator",
         "stock_fhps_detail_em", "stock_history_dividend_detail", "stock_dividend_cninfo",
