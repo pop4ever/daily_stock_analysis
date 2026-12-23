@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import statistics
 import urllib.request
 from typing import Callable, Dict, List, Optional
 
@@ -212,11 +214,32 @@ def fetch_valuation(codes: List[str], warn: Callable[[str], None] = print) -> Di
     return merged
 
 
+# ST / 退市风险警示的名字形状。A 股这类标记都在**词首**（ST/*ST/SST/S*ST/退市），
+# 退市整理期股票名以「退」结尾（海润退）。用**前缀 + 后缀**而不是「名字里含 ST」——
+# 后者会误伤任何含拉丁字母 ST 的名称。
+_ST_PREFIXES = ("S*ST", "SST", "*ST", "ST", "N*ST", "NST", "退市")
+
+
+def is_st_name(name: object) -> bool:
+    """股票名是否属于 ST / 退市风险警示一类（事件选股不参与）。"""
+    u = re.sub(r"\s+", "", str(name or "")).upper()
+    if not u:
+        return False
+    return u.startswith(_ST_PREFIXES) or u.endswith("退")
+
+
 def apply_to_picks(picks: List[dict], val: Dict[str, dict], warn=print) -> List[dict]:
     """挂估值到 picks，并按门槛剔除。
 
+    - **ST / 退市风险警示一律剔**（不依赖估值，名字就能判）。退市整理期股票没有
+      流动性可言，事件驱动买它等于接刀。
     - 市值门槛 `EVENT_MIN_MCAP_YI`（默认 30 亿，来自方案「不买 30 亿以下」）：
       **只在市值真的取到**时才剔。取不到不剔——缺数据不是小盘证据。
+    - 组内分位线 `EVENT_MCAP_QUANTILE`（默认 0=关）：取 (0,1) 时线 = 本组市值的该分位，
+      **实际用的门槛 = max(绝对地板, 分位线)**。
+      注意这是**相对量**：它永远砍掉约一半，砍的是"比同组小"而不是"有风险"。实测过一轮
+      半导体事件，组内中位 1587 亿，会把 1140 亿的盛美上海当"太小"剔掉，还会优先剔掉
+      本组受益分最高的那只——所以默认不开，别拿它替掉绝对地板。
     - PE 上限 `EVENT_PE_MAX`（默认 0 = 关闭）：事件语境下「多少倍算贵」没有客观线，
       亏损股 PE 为负也不该用 PE 杀；给了正数才生效。
     被剔的记进 `pick['dropped_reason']` 并由调用方渲染，不静默消失。
@@ -225,6 +248,10 @@ def apply_to_picks(picks: List[dict], val: Dict[str, dict], warn=print) -> List[
         min_mcap = float(os.environ.get("EVENT_MIN_MCAP_YI", "30"))
     except ValueError:
         min_mcap = 30.0
+    try:
+        q = float(os.environ.get("EVENT_MCAP_QUANTILE", "0") or 0)
+    except ValueError:
+        q = 0.0
     try:
         pe_max = float(os.environ.get("EVENT_PE_MAX", "0"))
     except ValueError:
@@ -237,11 +264,28 @@ def apply_to_picks(picks: List[dict], val: Dict[str, dict], warn=print) -> List[
         p["val"] = v
         if not v:
             p["val_missing"] = True
+
+    # 分位线要用**整组**算，不能边剔边算（边剔边算会让线随剔除顺序漂）
+    q_line = None
+    if 0 < q < 1:
+        pool = [m for m in (_num_key(val.get(str(p.get("code"))) or {}, "mcap_yi") for p in picks)
+                if m is not None and m > 0]
+        if len(pool) >= 4:   # 组太小分位数只是噪声，明说不装
+            q_line = statistics.quantiles(pool, n=100)[max(0, int(round(q * 100)) - 1)]
+        else:
+            warn(f"组内只有 {len(pool)} 只取到市值，分位线不可用（需 ≥4），本轮只按绝对地板")
+    floor = max(min_mcap, q_line or 0.0)
+    floor_note = (f"（组内 P{int(round(q * 100))} = {q_line:g} 亿）" if q_line else "")
+
+    for p in picks:
+        v = p["val"]
         mcap = _num_key(v, "mcap_yi")
         pe = _num_key(v, "pe_ttm")
         reason = None
-        if mcap is not None and mcap < min_mcap:
-            reason = f"总市值 {mcap:g} 亿 < 门槛 {min_mcap:g} 亿"
+        if is_st_name(p.get("name")) or is_st_name(v.get("name")):
+            reason = "ST/退市风险警示，事件选股不参与"
+        elif mcap is not None and mcap < floor:
+            reason = f"总市值 {mcap:g} 亿 < 门槛 {floor:g} 亿{floor_note}"
         elif pe_max > 0 and pe is not None and pe > 0 and pe > pe_max:
             reason = f"PE-TTM {pe:g} > 上限 {pe_max:g}"
         (dropped if reason else kept).append(p)

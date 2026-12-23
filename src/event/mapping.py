@@ -719,6 +719,16 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
         by_code.setdefault(c["code"], c)
     cands = list(by_code.values())
 
+    # ST / 退市风险警示：在进 LLM 之前就走。别把批次预算花在**根本不能买**的票上，
+    # 也别等打分打完才发现第一名是 ST（打分是最贵的一段）。
+    from .valuation import is_st_name
+    st_out = [c for c in cands if is_st_name(c.get("name"))]
+    if st_out:
+        cands = [c for c in cands if not is_st_name(c.get("name"))]
+        warn(f"候选池剔除 ST/退市风险警示 {len(st_out)} 只："
+             + "、".join(str(c.get("name") or c.get("code")) for c in st_out[:5])
+             + ("…" if len(st_out) > 5 else ""))
+
     cands = coarse_filter(event, cands, warn=warn, budget=budget)
     cands, misses = ground(cands, warn=warn)
     if misses > 15:

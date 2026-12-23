@@ -1536,3 +1536,102 @@ def test_calibration_says_when_judge_is_unavailable(tmp_path):
     out = _run_calibration(tmp_path, ["--jsonl", str(jl), "--db", str(db), "--horizon", "1",
                                       "--min-total", "1", "--min-n", "1"])
     assert "盘中半根判据不可用" in out.stdout and "这不是「查过、干净」" in out.stdout
+
+
+# ---------- ST / 退市风险警示 与 市值门槛的两种口径 ----------
+def test_is_st_name_only_matches_real_markers():
+    """ST 判定必须认前缀/后缀，不能"名字里含 ST 就算"——那会误伤含拉丁字母的名称。"""
+    from src.event.valuation import is_st_name
+    for n in ["ST天山", "ST 天山", "*ST海润", "S*ST华源", "SST前锋", "退市海润", "海润退", "N*ST某"]:
+        assert is_st_name(n), f"漏判 {n}"
+    for n in ["天山生物", "常山北明", "宁德时代", "百利天恒", "诺诚健华", "科陆电子", "", None, 123]:
+        assert not is_st_name(n), f"误伤 {n}"
+
+
+def test_screen_drops_st_before_the_llm(monkeypatch):
+    """ST 必须在 coarse_filter（进模型）之前就出池，且明说剔了谁。"""
+    from src.event import mapping as Mp
+    from src.event import valuation as Val
+    codes = [f"6000{i:02d}" for i in range(5)] + ["600099"]
+    cands = [{"code": c, "name": ("*ST海润" if c == "600099" else f"股{c}"),
+              "main_business": "主营", "boards": ["PCB概念"]} for c in codes]
+    ranked = [dict(c, comp={"total": 80.0 - i, "parts": {}, "unstable": False},
+                   n_samples=3, n_runs=3, benefit_median=70.0, benefit_spread=0)
+              for i, c in enumerate(cands) if c["code"] != "600099"]
+    pool_seen, msgs = {}, []
+
+    monkeypatch.setattr(Mp, "locate_protagonists", lambda prot, warn=None: [])
+    monkeypatch.setattr(Mp, "load_concept_map", lambda warn=None: (["PCB概念"], {}))
+    monkeypatch.setattr(Mp, "pick_boards", lambda ev, menu, warn=None: ["PCB概念"])
+    monkeypatch.setattr(Mp, "candidates_from_map", lambda boards, m: [dict(c) for c in cands])
+    monkeypatch.setattr(Mp, "coarse_filter",
+                        lambda ev, cs, warn=None, **kw: (pool_seen.setdefault("pool", [c["code"] for c in cs]), cs)[1])
+    monkeypatch.setattr(Mp, "ground", lambda cs, warn=None: (cs, 0))
+    monkeypatch.setattr(Mp, "score",
+                        lambda ev, cs, top=5, warn=None, **kw: (ranked[:top], "理由"))
+    monkeypatch.setattr(Mp, "deep_dive", lambda ev, ps, warn=None: {})
+    monkeypatch.setattr(Val, "fetch_valuation",
+                        lambda codes, warn=None: {c: {"mcap_yi": 500.0} for c in codes})
+    monkeypatch.delenv("EVENT_MIN_MCAP_YI", raising=False)
+    monkeypatch.delenv("EVENT_MCAP_QUANTILE", raising=False)
+
+    res = Mp.screen({"event_summary": "e", "direction": "利好"}, top=5, min_cands=2,
+                    warn=msgs.append)
+    assert "600099" not in pool_seen["pool"], "ST 还留在候选池 = 白烧打分预算"
+    assert all("600099" != p["code"] for p in res["picks"])
+    assert any("ST" in m for m in msgs), "悄悄剔除不报名"
+
+
+def test_st_is_dropped_even_when_valuation_is_missing():
+    """ST 靠名字判，缺估值也必须剔；同组正常股不受影响。"""
+    from src.event.valuation import apply_to_picks
+    picks = [{"code": "1", "name": "*ST海润"}, {"code": "2", "name": "好股"}]
+    kept = apply_to_picks(picks, {"2": {"mcap_yi": 50.0}}, warn=lambda m: None)
+    assert [p["code"] for p in kept] == ["2"]
+    assert "ST" in picks[0]["dropped_reason"]
+
+
+def test_mcap_quantile_line_uses_median_and_never_below_absolute_floor():
+    """分位线开了 → 实际门槛 = max(绝对地板, 组内分位)。这里 8 只 10~80 亿，P50=45 → 门槛 45。"""
+    from src.event.valuation import apply_to_picks
+    codes = [f"6000{i}" for i in range(8)]
+    picks = [{"code": c, "name": f"股{c}"} for c in codes]
+    val = {c: {"mcap_yi": 10.0 + 10.0 * i} for i, c in enumerate(codes)}
+    kept = apply_to_picks(picks, val, warn=lambda m: None)   # 默认关（地板 30）
+    # 默认只按绝对地板：10/20 亿被剔，30/40 亿留——中位数没参与（P50 会把 30/40 也杀了）
+    assert [p["code"] for p in kept] == ["60002", "60003", "60004", "60005", "60006", "60007"]
+
+    import os
+    os.environ["EVENT_MCAP_QUANTILE"] = "0.5"
+    os.environ["EVENT_MIN_MCAP_YI"] = "30"
+    try:
+        picks2 = [{"code": c, "name": f"股{c}"} for c in codes]
+        kept2 = apply_to_picks(picks2, {c: dict(v) for c, v in val.items()}, warn=lambda m: None)
+        assert [p["code"] for p in kept2] == ["60004", "60005", "60006", "60007"], \
+            "P50=45 → 45 亿以下都该剔（含 10/20/30/40）"
+        assert "45" in picks2[0]["dropped_reason"] and "P50" in picks2[0]["dropped_reason"]
+        # 绝对地板更高的时候，不能被分位线拉低
+        os.environ["EVENT_MIN_MCAP_YI"] = "60"
+        picks3 = [{"code": c, "name": f"股{c}"} for c in codes]
+        kept3 = apply_to_picks(picks3, {c: dict(v) for c, v in val.items()}, warn=lambda m: None)
+        assert [p["code"] for p in kept3] == ["60005", "60006", "60007"], "floor 取 max(60,45)；60 亿不 < 60 故留"
+    finally:
+        os.environ.pop("EVENT_MCAP_QUANTILE", None)
+        os.environ["EVENT_MIN_MCAP_YI"] = "30"
+
+
+def test_quantile_on_tiny_group_says_so_instead_of_faking_a_line():
+    """组内取到市值的不足 4 只 → 明说分位线不可用，绝不拿 3 个数的中位数装判定。"""
+    from src.event.valuation import apply_to_picks
+    import os
+    os.environ["EVENT_MCAP_QUANTILE"] = "0.5"
+    msgs = []
+    try:
+        picks = [{"code": "1", "name": "甲", "val": {}}, {"code": "2", "name": "乙"},
+                 {"code": "3", "name": "丙"}]
+        val = {"1": {"mcap_yi": 100.0}, "2": {"mcap_yi": 5.0}, "3": {}}  # 只有 2 只取到
+        kept = apply_to_picks(picks, val, warn=msgs.append)
+        assert any("分位线不可用" in m for m in msgs), "分位数不可用必须说出来"
+        assert [p["code"] for p in kept] == ["1", "3"], "退化成绝对地板（5 亿 < 30 亿仍剔）"
+    finally:
+        os.environ.pop("EVENT_MCAP_QUANTILE", None)
