@@ -74,6 +74,8 @@ def build_records(event: dict, screen: dict, run_date: str = "") -> List[dict]:
                 "event_summary": str(ev.get("event_summary", ""))[:120],
                 "category": ev.get("category", ""),
                 "direction": ev.get("direction", ""),
+                # 卡片上那个「直接受损」就是它；以前没落库 → 台账无法按方向复盘
+                "link_type": p.get("link_type", ""),
                 "priced_tier": ev.get("priced_tier", ""),
                 # 排序依据（复盘「模型自评环节 vs 后来走势」时要能拆开各项）
                 "comp_total": comp.get("total"),

@@ -189,6 +189,7 @@ def event_context_markdown(ctx: dict) -> str:
 
     # 一眼版：先说买了谁。卡很长（新闻原文在最前），不置顶就得翻到底才看见代码。
     top_picks = scr.get("picks") or []
+    picks_now = top_picks
     if top_picks:
         lines.append("## 🎯 本轮标的（一眼版）")
         lines.append("")
@@ -259,8 +260,18 @@ def event_context_markdown(ctx: dict) -> str:
             lines.append(why)
             lines.append("")
 
-    lines.append("## 🎯 事件标的（按事件关联分排序；技术面/基本面见下方个股报告）")
-    lines.append("")
+    avoid = scr.get("avoid") or []
+    if not picks_now:
+        # 事件只有受损侧：A 股个股做空不可执行，没有可买方向就明说，绝不拿利空名单凑 5 只
+        lines.append("## ⚠️ 本轮无可买方向（事件只有受损侧）")
+        lines.append("")
+        lines.append("> 只做多框架下，受损方**不是买入建议**；下面只是别买它、"
+                     "以及撞到你自选股时要留意的风险提示。")
+        lines.append("")
+    else:
+        lines.append("## 🎯 事件标的（按事件关联分排序；技术面/基本面见下方个股报告）")
+        lines.append("")
+    picks_now = avoid
     for i, p in enumerate(scr.get("picks", []), 1):
         comp = p.get("comp") or {}
         parts = comp.get("parts") or {}

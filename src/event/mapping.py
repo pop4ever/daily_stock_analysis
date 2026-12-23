@@ -520,6 +520,7 @@ def composite_pick(pick: dict) -> dict:
 
 
 def score(event: dict, cands: List[dict], top: int = 5,
+          avoid_out: Optional[List[dict]] = None,
           pool_cap: int = 60, warn: Callable[[str], None] = print,
           budget: Optional[Budget] = None) -> List[dict]:
     if len(cands) > pool_cap:
@@ -627,8 +628,18 @@ def score(event: dict, cands: List[dict], top: int = 5,
                               0 if p["comp"]["no_evidence"] else 1,
                               p["comp"]["total"],
                               -(p.get("benefit_spread", 0) or 0)), reverse=True)
+    # G1 硬闸：受损方**不得**占买入位。以前只排序不剔除（"利空股值得被关注，但不占受益位"），
+    # 结果事件只有受损侧时 top-5 全是利空股（2026-12-23 15:10 那轮 5/5 全利空，实测台账）。
+    # A 股个股做空不可执行（转融券暂停、券源枯竭），推利空股没有任何变现路径 → 劈成避开清单。
+    def is_victim(p):
+        return p.get("direction") == "利空" or p.get("link_type") == "直接受损"
+    buy = [p for p in picks if not is_victim(p)]
+    if avoid_out is not None:
+        avoid_out.extend(p for p in picks if is_victim(p))
+    if avoid_out and len(avoid_out) + len(buy) != len(picks):
+        warn("方向劈叉计数对不上（可买+避开 != 打分总数），按可买清单继续")
     why = next((w for w in why_list if w.strip()), "")[:600]
-    return picks[:top], why
+    return buy[:top], why
 
 
 def sort_picks(picks: List[dict]) -> List[dict]:
@@ -737,7 +748,9 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
     # 多打几只候补：门槛剔掉的由后位补上，避免 5 只变 4 只。深度可配（EVENT_GATE_EXTRA，
     # 默认 5）；前 top+extra 里剔掉超过 extra 只就凑不满，凑不满时卡片明说不静默缩水
     extra = max(3, int(os.environ.get("EVENT_GATE_EXTRA", "5") or 5))
-    ranked, why_these = score(event, cands, top=top + extra, warn=warn, budget=budget)
+    avoid: List[dict] = []
+    ranked, why_these = score(event, cands, top=top + extra, warn=warn, budget=budget,
+                              avoid_out=avoid)
     if not ranked and cands:
         raise EventLLMError("事件候选非空但打分结果为空")
 
@@ -776,7 +789,10 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
     prots_missing = [p for p in prots
                      if p["code"] not in picks_by_code and p["code"] not in dropped_codes]
     prots_dropped = [p for p in prots if p["code"] in dropped_codes]
-    return {"source": src_label, "boards": boards, "picks": picks,
+    if avoid:
+        warn(f"受损方不占买入位，转避开清单 {len(avoid)} 只："
+             + "、".join(f"{a.get('name')}({a.get('code')})" for a in avoid[:6]))
+    return {"source": src_label, "boards": boards, "picks": picks, "avoid": avoid,
             "prots_missing": prots_missing, "prots_dropped": prots_dropped,
             "protagonists": [{"code": p.get("code"), "name": p.get("name")} for p in prots],
             "valuation_error": gate_err,
