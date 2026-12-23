@@ -346,6 +346,20 @@ def event_context_markdown(ctx: dict) -> str:
             lines.append(f"- {f}")
 
     lines.append("")
+    if avoid:
+        lines.append("")
+        lines.append("## ⛔ 同事件受损（避开清单，**不是买入建议**）")
+        lines.append("")
+        lines.append("> A 股个股做空现实不可执行（转融券暂停、融券券源枯竭），这里只是别买；"
+                     "撞上你的自选股就当风险提示。")
+        lines.append("")
+        for a in avoid[:6]:
+            comp = a.get("comp") or {}
+            lines.append(f"- **{a.get('name', '')} {a.get('code', '')}**"
+                         f"｜{a.get('link_type', '')}｜暴露分 "
+                         f"{round(comp.get('total', a.get('score', 0)) or 0)}")
+        lines.append("")
+
     lines.append("## 📐 分数口径")
     lines.append("")
     lines.append("关联分 = 证据 20 + 主营核心度 20 + 环节受益 30 + 直接性 20（满分 90）。")
