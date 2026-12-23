@@ -137,6 +137,77 @@ def fwd_ret(bars: List[tuple], run_date: str, horizon: int,
     return (p1 / p0 - 1.0) * 100.0 if p0 else None
 
 
+def cluster_picks_by_topic(rows: List[dict], window_days: int = 5,
+                           min_overlap: int = 2):
+    """同一题材被反复跑出来的样本，每簇只留**最早那轮**当独立样本。
+
+    为什么需要（2026-12-23 实测台账）：17:07 与 18:07 两轮都在讲存储芯片长协，
+    LLM 换了措辞 → 指纹/标题交集/摘要相似度三层去重**全都挡不住**（不同 event_fp），
+    但两轮 TOP5 有 4/5 是同一批票（长鑫科技、兆易创新、江波龙、佰维存储）。
+    同题材的 picks 后验收益完全相关，算进 n 就是把样本量灌水——
+    而 n 是「PE 阈值能不能开」唯一的依据。
+
+    判据（确定性，不靠模型）：两轮的入选代码重叠 ≥ min_overlap 且日期相差 ≤ window_days
+    就并到一个簇（并查集传递闭包）。簇内按出现顺序留第一轮，其余整轮剔除、单独计数。
+    返回 (kept, n_dropped, n_clusters)。
+    """
+    from datetime import date
+
+    def _d(x):
+        try:
+            return date.fromisoformat(str(x.get("run_date", ""))[:10])
+        except Exception:
+            return None
+
+    runs: Dict[str, dict] = {}
+    for i, r in enumerate(rows):
+        k = (str(r.get("run_id") or "") or
+             f'{r.get("run_date", "")}|{r.get("event_fp", "")}')
+        s = runs.setdefault(k, {"codes": set(), "date": _d(r), "first": i})
+        c = str(r.get("code", "") or "")
+        if c and not r.get("dropped"):
+            s["codes"].add(c)
+    keys = list(runs)
+    parent = {k: k for k in keys}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i, a in enumerate(keys):
+        ra = runs[a]
+        for b in keys[i + 1:]:
+            rb = runs[b]
+            if ra["date"] is None or rb["date"] is None:
+                continue
+            if abs((ra["date"] - rb["date"]).days) > window_days:
+                continue
+            if len(ra["codes"] & rb["codes"]) < min_overlap:
+                continue
+            pa, pb = find(a), find(b)
+            if pa != pb:
+                parent[max(pa, pb, key=lambda x: runs[x]["first"])] = min(
+                    pa, pb, key=lambda x: runs[x]["first"])
+
+    leaders = {}
+    for k in keys:
+        c = find(k)
+        if c not in leaders or runs[k]["first"] < runs[leaders[c]]["first"]:
+            leaders[c] = k
+    keep = set(leaders.values())
+    kept, n_drop = [], 0
+    for r in rows:
+        k = (str(r.get("run_id") or "") or
+             f'{r.get("run_date", "")}|{r.get("event_fp", "")}')
+        if k in keep:
+            kept.append(r)
+        else:
+            n_drop += 1
+    return kept, n_drop, len(leaders)
+
+
 def summarize(rows: List[dict], bars: Dict[str, List[tuple]], horizon: int,
               key: str, min_n: int, min_total: int, title: str,
               suspect: Optional[set] = None) -> bool:
@@ -223,9 +294,12 @@ def main() -> int:
         uniq.append(r)
     dup = len(rows) - len(uniq)
     rows = uniq
+    rows, n_topic_drop, n_topic_clusters = cluster_picks_by_topic(rows)
     picked = [r for r in rows if not r.get("dropped")]
     dropped = [r for r in rows if r.get("dropped")]
-    print(f"台账 {jl}\n共 {len(rows)} 条（重复事件标的已去重 {dup} 条）："
+    print(f"台账 {jl}\n共 {len(rows)} 条（重复事件标的已去重 {dup} 条；"
+          f"同题材簇去重 {n_topic_drop} 条，剩 {n_topic_clusters} 个题材簇，"
+          f"簇内只留最早那轮当独立样本）："
           f"入选 {len(picked)}、门槛剔除 {len(dropped)}"
           + (f"、**坏行 {bad} 条已跳过**（台账可能被中断写入截断，查一下）" if bad else ""))
     for r in picked:

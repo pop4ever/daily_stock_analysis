@@ -1839,3 +1839,76 @@ def test_push_log_carries_fingerprint():
     import pathlib
     src = pathlib.Path("main.py").read_text()
     assert "事件卡片已单独推送" in src and "指纹=%s" in src
+
+
+# ---------- 同题材重复跑：样本独立性（台账里已实际发生的那对存储芯片长协） ----------
+
+def _cal_cluster_fn():
+    import importlib.util
+    root = pathlib.Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "calmod", str(root / "scripts" / "event_pe_calibration.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m.cluster_picks_by_topic
+
+
+def test_topic_cluster_merges_same_topic_runs():
+    """17:07 与 18:07 两轮讲同一件事、4/5 相同 → 只留最早那轮当独立样本。"""
+    fn = _cal_cluster_fn()
+    rows = ([{"run_id": "r1", "run_date": "2026-12-23", "code": c, "dropped": False}
+             for c in ("688825", "603986", "301308", "688525", "688110")] +
+            [{"run_id": "r2", "run_date": "2026-12-23", "code": c, "dropped": False}
+             for c in ("688825", "603986", "301308", "688525", "688449")])
+    kept, n_drop, n_clusters = fn(rows)
+    assert n_drop == 5 and n_clusters == 1
+    assert {r["run_id"] for r in kept} == {"r1"}       # 留最早那轮
+
+
+def test_topic_cluster_keeps_unrelated_runs_apart():
+    """不同题材/不相邻日期/重叠不足 → 不许并簇（并错就是白丢样本）。"""
+    fn = _cal_cluster_fn()
+    def run(rid, d, codes):
+        return [{"run_id": rid, "run_date": d, "code": c, "dropped": False} for c in codes]
+    rows = (run("a", "2026-12-23", ["1", "2", "3", "4", "5"]) +
+            run("b", "2026-12-23", ["6", "7", "8", "9", "10"]) +          # 完全不同
+            run("c", "2026-12-23", ["1", "21", "22", "23", "24"]) +      # 只与 a 重 1 只 → 不并
+            run("d", "2026-12-15", ["1", "2", "3", "4", "5"]))            # 同票但 8 天前 → 不并
+    kept, n_drop, n_clusters = fn(rows)
+    assert n_drop == 0 and n_clusters == 4
+
+
+def test_topic_cluster_is_transitive():
+    """A~B、B~C → 三跑一簇（传递闭包），否则会按比较顺序漏掉。"""
+    fn = _cal_cluster_fn()
+    def run(rid, d, codes):
+        return [{"run_id": rid, "run_date": d, "code": c, "dropped": False} for c in codes]
+    rows = (run("a", "2026-12-21", ["1", "2", "3", "4", "5"]) +
+            run("b", "2026-12-22", ["1", "2", "8", "9", "10"]) +
+            run("c", "2026-12-23", ["8", "9", "10", "11", "12"]))
+    kept, n_drop, n_clusters = fn(rows)
+    assert n_clusters == 1 and n_drop == 10 and {r["run_id"] for r in kept} == {"a"}
+
+
+def test_calibration_reports_topic_cluster_dedup_in_output(tmp_path):
+    """去重必须**出声**（计数+簇数），不能静默丢样本。"""
+    rows = ([{"run_id": "r1", "run_date": "2026-12-01", "code": c, "name": f"股{c}",
+              "dropped": False, "pe_ttm": 15.0, "chain": "桶A", "event_fp": "fpA"}
+             for c in ("600000", "600001")] +
+            [{"run_id": "r2", "run_date": "2026-12-01", "code": c, "name": f"股{c}",
+              "dropped": False, "pe_ttm": 15.0, "chain": "桶A", "event_fp": "fpB"}
+             for c in ("600000", "600001")])
+    jl = tmp_path / "picks.jsonl"
+    jl.write_text(_mk_ledger_lines(rows), encoding="utf-8")
+    import sqlite3
+    db = tmp_path / "db.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("create table stock_daily (code text, date text, close real)")
+    for c in ("600000", "600001"):
+        for d, px in [("2026-12-02", 11.0), ("2026-12-03", 12.0)]:
+            con.execute("insert into stock_daily values (?,?,?)", (c, d, px))
+    con.commit(); con.close()
+    out = _run_calibration(tmp_path, ["--jsonl", str(jl), "--db", str(db), "--horizon", "1",
+                                      "--min-total", "1", "--min-n", "1"])
+    assert "同题材簇去重 2 条" in out.stdout
+    assert "1 个题材簇" in out.stdout
