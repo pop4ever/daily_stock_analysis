@@ -79,6 +79,48 @@ def _prepare_spaced_python(tmp_path: Path) -> tuple[str, Path | None]:
     return sys.executable, None
 
 
+def _mktemp_honors_tmpdir() -> bool:
+    """本机 `mktemp -d` 是否把结果放在调用方给的 TMPDIR 下。
+
+    实测（2026-12-23，macOS）：**不认** —— /usr/bin/mktemp 走 confstr(_CS_DARWIN_USER_TEMP_DIR)，
+    `TMPDIR=/tmp/x?y mktemp -d` 仍返回 /var/folders/.../T/tmp.XXXX；GNU coreutils 的 mktemp 认。
+    依赖这一前提的 5 条用例（端到端 TMPDIR 注入：非 ASCII / `%` / `?` 路径、env 清洗）
+    在 macOS 上**构造不出被测场景**：脚本拿到的工作目录里没有那个特殊字符，
+    于是既不会触发 `unsafe SQLite workspace path` 守卫（危险路径从未出现，不是绕过），
+    也不会落在用例断言的目录下（→ is_relative_to 失败、npm shim 被调到 → rc=99）。
+
+    用运行时实测当门，而不是写死 sys.platform != "linux"：
+    哪天某台 mac 的 mktemp 认了 TMPDIR，这些用例会自动重新跑起来。
+    """
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="dsa-tmpdir-probe-") as probe:
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": probe}
+        try:
+            out = subprocess.run(["mktemp", "-d"], env=env, capture_output=True,
+                                 text=True, timeout=10).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if not out:
+            return False
+        # macOS 的 /var 是 /private/var 的 symlink，比较前要各自规范化
+        import os
+
+        return os.path.realpath(out).startswith(os.path.realpath(probe))
+
+
+_MKTEMP_HONORS_TMPDIR = _mktemp_honors_tmpdir()
+requires_tmpdir_honored = pytest.mark.skipif(
+    not _MKTEMP_HONORS_TMPDIR,
+    reason=(
+        "本用例要靠 TMPDIR 注入控制脚本的工作目录，而本机 mktemp -d 不认 TMPDIR"
+        "（macOS 走 _CS_DARWIN_USER_TEMP_DIR）→ 场景构造不出来。"
+        "CI（ubuntu，GNU mktemp）照常全量保护。"
+    ),
+)
+
+
 def test_app_lifespan_respects_smoke_isolation_flags(monkeypatch, tmp_path) -> None:
     """API startup with smoke flags must not reconcile scheduler or warm AkShare."""
     from fastapi.testclient import TestClient
@@ -160,6 +202,7 @@ def test_playwright_config_pins_vite_webserver_to_same_origin_api() -> None:
     assert "DSA_WEB_SMOKE_SAME_ORIGIN_API: 'true'" in playwright_cfg
 
 
+@requires_tmpdir_honored
 def test_web_auth_smoke_script_scrubs_env_and_isolates_akshare_end_to_end(tmp_path) -> None:
     """Running scripts/web_auth_smoke.sh under poisoned env & spaced paths must isolate backend, Vite env, and shell startup."""
     bash_bin = _find_posix_bash()
@@ -512,6 +555,7 @@ PY
         "cp1252",
     ],
 )
+@requires_tmpdir_honored
 def test_web_auth_smoke_script_handles_non_ascii_temp_path_without_utf8_mode(
     tmp_path: Path, caller_encoding_mode: str
 ) -> None:
@@ -736,6 +780,7 @@ PY
     assert not workspace_dir.exists()
 
 
+@requires_tmpdir_honored
 def test_web_auth_smoke_script_handles_percent_env_var_temp_path(tmp_path: Path) -> None:
     """scripts/web_auth_smoke.sh must not let Windows cmd.exe expand literal %USERNAME% in temp paths."""
     bash_bin = _find_posix_bash()
@@ -936,6 +981,7 @@ PY
     assert not workspace_dir.exists()
 
 
+@requires_tmpdir_honored
 def test_web_auth_smoke_script_rejects_question_mark_temp_path_before_db_write(tmp_path: Path) -> None:
     """On POSIX, TMPDIR containing '?' must fail fast before any SQLite file is created inside or outside workspace."""
     if os.name == "nt":
