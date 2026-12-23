@@ -141,3 +141,79 @@ def test_gate_is_inert_when_switch_on():
     svc = _dummy(push_stock_cards=True)
     svc.send_to_dummy("仪表盘", viewmodel=_vm_with_stocks())
     assert len(svc.calls) == 1
+
+
+# ---------- 真构造：证明 __init__ 真的装了守卫，而不是测试自己调的 ----------
+class _AnyCfg:
+    """任何属性都返回 None → 没有任何渠道被配起来（构造期不联网）。"""
+
+    def __getattr__(self, name):
+        return None
+
+
+def _real_service(push_stock_cards: bool):
+    from unittest.mock import patch
+
+    import src.notification as N
+
+    cfg = _AnyCfg()
+    cfg.push_stock_cards = push_stock_cards
+    with patch.object(N, "get_config", return_value=cfg):
+        return N.NotificationService()
+
+
+def test_real_init_installs_the_gate():
+    """守卫是 `__init__` 里自动装的。要是哪天有人把它挪走/改名，
+    这条必须红——否则开关又变成"代码里有、线上不生效"。"""
+    svc = _real_service(push_stock_cards=False)
+    for name in ("send_to_feishu", "send_to_telegram", "send_to_wechat"):
+        assert name in svc.__dict__, f"{name} 没有被包上守卫（实例上找不到包装）"
+
+
+def test_every_public_viewmodel_entrypoint_is_wrapped():
+    """按签名穷举：所有接受 `viewmodel=` 的公开入口都必须受管。
+
+    这是"漏一个入口就照发"的唯一防线——渠道有 12 个 mixin，人肉数过就一定会漏
+    （我就漏过一次：只堵 send_with_results，pipeline 直调 send_to_feishu 照样发）。
+    """
+    import inspect
+
+    svc = _real_service(push_stock_cards=False)
+    expect = {
+        name for name, fn in vars(type(svc)).items()
+        if not name.startswith("_") and name != "send_to_context" and callable(fn)
+        and "viewmodel" in _safe_sig(fn)
+    }
+    wrapped = {name for name, attr in vars(svc).items() if callable(attr)}
+    missing = expect - wrapped
+    assert not missing, f"这些渠道入口接受 viewmodel 却没被守卫包住: {sorted(missing)}"
+
+
+def _safe_sig(fn):
+    import inspect
+
+    try:
+        return inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+
+
+def test_real_service_suppresses_stock_dashboard_without_touching_network():
+    """真服务 + 开关关：个股仪表盘入口直接返回 True，不进 sender 主体。"""
+    svc = _real_service(push_stock_cards=False)
+    sentinel = {"hit": False}
+
+    def _spy(*_a, **_k):
+        sentinel["hit"] = True
+        return False
+
+    # 把真正的发送实现换掉：被调用=没拦住（且绝不让测试有机会联网）
+    svc._send_to_channel = _spy
+    assert svc.send_to_feishu("仪表盘", viewmodel=_vm_with_stocks(5)) is True
+    assert sentinel["hit"] is False
+
+
+def test_real_service_still_sends_when_switch_on():
+    svc = _real_service(push_stock_cards=True)
+    # 没配任何渠道 → 真实现会返回 False；重点是"没被守卫短路"（守卫会返回 True）
+    assert svc.send_to_feishu("仪表盘", viewmodel=_vm_with_stocks()) is False
