@@ -53,7 +53,8 @@ def build_records(event: dict, screen: dict, run_date: str = "") -> List[dict]:
     tags = ((screen.get("deep_dive") or {}).get("tags") or {})
     ev = event or {}
     rows: List[dict] = []
-    for key, dropped in (("picks", False), ("dropped_valuation", True)):
+    # avoid = 受损方（避开清单）：以前根本不在这里 → 台账只看得见买入的，看不见"当时叫你别买的"
+    for key, dropped in (("picks", False), ("dropped_valuation", True), ("avoid", True)):
         for p in screen.get(key) or []:
             code = str(p.get("code", ""))
             v = p.get("val") or {}
@@ -69,7 +70,9 @@ def build_records(event: dict, screen: dict, run_date: str = "") -> List[dict]:
                 "code": code,
                 "name": p.get("name", ""),
                 "dropped": dropped,
-                "drop_reason": p.get("dropped_reason", ""),
+                "drop_reason": p.get("dropped_reason") or (
+                    "受损方：不进买入清单（A 股个股做空不可执行，仅作风险提示）"
+                    if key == "avoid" else ""),
                 # 事件属性（同一事件的多只共享，便于按事件聚类）
                 "event_summary": str(ev.get("event_summary", ""))[:120],
                 "category": ev.get("category", ""),

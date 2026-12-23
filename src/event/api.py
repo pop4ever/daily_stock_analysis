@@ -37,12 +37,7 @@ def run_event_screen(hours: int = 6, top: int = 5, rank: int = 1,
         warn(f"事件映射失败: {type(e).__name__}: {e}"
              + (f" | raw: {raw}" if raw else ""))
         return None
-    if not res.get("picks"):
-        warn("事件选股结果为空，放弃事件模式")
-        return None
-    from .telemetry import record as _record_picks
-    _record_picks(event, res, warn=warn)
-    return {"event": event, "screen": res}
+    return _finish_event(event, res, warn)
 
 
 def run_event_probe(hours: int = 6, top: int = 5, max_ranks: int = 3,
@@ -81,10 +76,11 @@ def run_event_probe(hours: int = 6, top: int = 5, max_ranks: int = 3,
             warn(f"事件映射失败: {type(e).__name__}: {e}"
                  + (f" | raw: {raw}" if raw else ""))
             return None
-        if not res.get("picks"):
-            warn("事件选股结果为空，放弃事件模式")
-            return None
-        from .telemetry import record as _record_picks
+        ctx = _finish_event(event, res, warn)
+        if ctx is not None:
+            return ctx
+        # 这个排名映射完啥可推的都没有 → 排除它、往后翻排名，而不是像以前那样整轮放弃
+        excludes.append(event.get("event_summary", ""))
         _record_picks(event, res, warn=warn)
         return {"event": event, "screen": res}
     warn(f"候选事件（前 {max_ranks} 个）均已推送过，无新事件")
@@ -92,6 +88,25 @@ def run_event_probe(hours: int = 6, top: int = 5, max_ranks: int = 3,
 
 
 CIRCLED = list("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮")
+
+
+def _finish_event(event: dict, res: dict, warn) -> Optional[dict]:
+    """收尾：picks 空**不等于**无事可说。
+
+    2026-12-23 的 Bug#1（云端评审 REFUTED 的那条，我自己也没验可达性）：
+    这里原来一句 `if not picks: return None`，于是 G5 的「无可买方向 + 避开清单」
+    端到端**根本走不到**，避开清单连台账都没进（return 在 _record_picks 之前）。
+    """
+    picks, avoid = res.get("picks") or [], res.get("avoid") or []
+    if not picks and not avoid:
+        warn("事件选股结果为空，放弃事件模式")
+        return None
+    if not picks:
+        warn(f"本轮无可买方向：{len(avoid)} 只全是受损方（A 股个股做空不可执行），"
+             f"推避开清单而不是买入清单")
+    from .telemetry import record as _record_picks
+    _record_picks(event, res, warn=warn)
+    return {"event": event, "screen": res}
 
 
 def _news_link_line(n: dict) -> str:

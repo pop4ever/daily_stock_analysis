@@ -1715,3 +1715,60 @@ def test_telemetry_records_link_type(tmp_path, monkeypatch):
     assert rows and rows[0]["link_type"] == "直接受损"
     assert rows[0]["p_direction"] == "利空"        # 每只票自己的方向
     assert rows[0]["direction"] == "多空分化"       # 事件级方向不被覆盖
+
+
+# ---------- Bug#1：无可买方向的卡片必须真能到用户面前（可达性，不是只测渲染函数） ----------
+
+def _fake_probe_env(monkeypatch, screen_ret):
+    import src.event.api as api
+    def fake_fetch(hours, warn):
+        return [{"time": "2026-12-23 10:00", "sources": ["财联社"],
+                 "title": "耗能监管", "content": "y"}]
+    monkeypatch.setattr(api, "fetch_news", fake_fetch)
+    monkeypatch.setattr(api, "adjudicate",
+                        lambda news, rank=1, excludes=None: {"event_summary": "事件1",
+                                                             "news_items": []})
+    monkeypatch.setattr(api, "mapping_screen",
+                        lambda event, top=5, min_cands=8, warn=print: dict(screen_ret))
+    return api
+
+
+_AVOID = [{"code": "300442", "name": "润泽科技", "direction": "利空",
+           "link_type": "直接受损", "score": 64, "comp": {"total": 64.0},
+           "benefit_median": 65, "benefit_spread": 1}]
+
+
+def test_run_event_screen_returns_ctx_when_only_avoid(monkeypatch):
+    """端到端可达性：picks 空 + avoid 非空 → 必须返回 ctx（以前这里 return None）。
+
+    Bug#1 就是这么死的：event_context_markdown 里那段「无可买方向 + 避开清单」写得再对，
+    上游 api 一句 return None 就永远渲染不到，而且避开清单连台账都没进
+    （return 在 _record_picks 之前）。只测渲染函数是测不出这个的。
+    """
+    api = _fake_probe_env(monkeypatch, {"picks": [], "avoid": list(_AVOID),
+                                        "source": "TDX", "boards": []})
+    ctx = api.run_event_screen(hours=6, warn=lambda m: None)
+    assert ctx is not None, "无可买方向时又被丢了 → 卡片永远不会推出去"
+    md = api.event_context_markdown(ctx)
+    assert "## ⚠️ 本轮无可买方向" in md and "润泽科技" in md and "不是买入建议" in md
+    # 避开清单进台账，且原因写明为什么不能买
+    rows = [__import__("json").loads(l) for l in
+            open(__import__("os").environ["EVENT_TELEMETRY_PATH"]) if l.strip()]
+    av = [r for r in rows if r["code"] == "300442"]
+    assert av and av[0]["dropped"] and "做空" in av[0]["drop_reason"]
+
+
+def test_run_event_probe_returns_ctx_when_only_avoid(monkeypatch):
+    """本地每小时跑的是 probe 路径，它也得能推出这张卡。"""
+    api = _fake_probe_env(monkeypatch, {"picks": [], "avoid": list(_AVOID),
+                                        "source": "TDX", "boards": []})
+    ctx = api.run_event_probe(hours=6, max_ranks=1, is_pushed=lambda ev: False,
+                              warn=lambda m: None)
+    assert ctx is not None and ctx["screen"]["avoid"][0]["code"] == "300442"
+
+
+def test_run_event_screen_still_gives_up_when_truly_empty(monkeypatch):
+    """既没可买也没受损 → 维持原行为（放弃事件模式），别把这条也放宽成假绿。"""
+    api = _fake_probe_env(monkeypatch, {"picks": [], "avoid": [],
+                                        "source": "TDX", "boards": []})
+    assert api.run_event_screen(hours=6, warn=lambda m: None) is None
