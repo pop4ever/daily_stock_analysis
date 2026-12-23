@@ -20,11 +20,18 @@ set -uo pipefail
 export PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
 
+ENV_FILE="${DSA_ENV_FILE:-$HOME/.config/dsa/env}"
+
+# 先读配置文件，再算其余变量。顺序反了会静默失效：上一版 DSA_LOCAL_LOGS 写在
+# ~/.config/dsa/env 里，但 LOG_DIR 在前面就定型了（env 到 67 行才 source），
+# 于是日志一直往默认目录写 —— 典型的「看着配了其实没生效」。
+# shellcheck disable=SC1090
+[ -r "$ENV_FILE" ] && . "$ENV_FILE"
+
 REPO_DIR="${DSA_REPO_DIR:-$HOME/projects/dsa-fork}"
 VENV_PY="${DSA_VENV_PY:-$HOME/dsa-venv/bin/python}"
-ENV_FILE="${DSA_ENV_FILE:-$HOME/.config/dsa/env}"
 STATE_DIR="${DSA_LOCAL_STATE:-$HOME/.local/state/dsa-event-local}"
-LOG_DIR="${DSA_LOCAL_LOGS:-$HOME/.dsa-data/logs-local}"
+LOG_DIR="${DSA_LOCAL_LOGS:-$HOME/dsa-data/logs-local}"
 STALE_MIN="${DSA_STALE_MIN:-95}"
 PULL="${DSA_GIT_PULL:-1}"
 ALERT_CONF="${ALERT_CONF:-$HOME/.config/ntfy-alert/conf}"
@@ -38,7 +45,7 @@ log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$STATE_DIR/dispatch.log"; }
 alert() {  # alert <SEV> <subject> <body>；投递成功返回 0
   local sev="$1" subject="$2" body="$3"
   if [ ! -r "$ALERT_CONF" ] || [ ! -r "$ALERTLIB" ]; then
-    log "报警不可用（缺 $ALERT_CONF 或 $ALERTLIB）：[$sev] $subject"; return 1
+    log "报警不可用（缺 $ALERT_CONF 或 ${ALERTLIB}）：[$sev] $subject"; return 1
   fi
   # shellcheck disable=SC1090
   . "$ALERT_CONF"; export NTFY_ALERT_HOST NTFY_URL_MACMINI
@@ -63,8 +70,6 @@ if [ ${#missing[@]} -gt 0 ]; then
   alert_or_log P1 "DSA 本地事件轮无法启动" "${missing[*]}"
   exit 1
 fi
-# shellcheck disable=SC1090
-. "$ENV_FILE"
 if [ -z "${FEISHU_WEBHOOK_URL:-}" ]; then
   log "FEISHU_WEBHOOK_URL 未配置 —— 跑也不推，等于白烧 LLM，直接失败"
   alert_or_log P1 "DSA 本地事件轮缺飞书配置" "$ENV_FILE 里没有 FEISHU_WEBHOOK_URL"
@@ -118,7 +123,7 @@ fi
 if [ $rc -eq 0 ]; then
   printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$STATE_DIR/last_ok"
   if was_alerted; then
-    if alert OK "DSA 本地事件轮恢复" "本轮成功（日志 $RUN_LOG）"; then
+    if alert OK "DSA 本地事件轮恢复" "本轮成功（日志 ${RUN_LOG}）"; then
       clear_alerted; log "恢复，已推 OK"
     else
       log "恢复通知投递失败，保留 alerted"
@@ -127,7 +132,7 @@ if [ $rc -eq 0 ]; then
 else
   # 124 = timeout 命令的超时码
   [ "$rc" = "124" ] && log "本轮超时被杀（> ${RUN_TIMEOUT}s）"
-  alert_or_log P1 "DSA 本地事件轮失败 rc=$rc" "日志 $RUN_LOG；$(tail -3 "$RUN_LOG" 2>/dev/null | tr '\n' ' ' | cut -c1-200)"
+  alert_or_log P1 "DSA 本地事件轮失败 rc=$rc" "日志 ${RUN_LOG}；$(tail -3 "$RUN_LOG" 2>/dev/null | tr '\n' ' ' | cut -c1-200)"
 fi
 
 # ---------- 看门狗：距上一次成功是否超窗 ----------

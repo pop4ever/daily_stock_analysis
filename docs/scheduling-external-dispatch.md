@@ -31,7 +31,7 @@ GitHub 官方口径：*"When a public repository is forked, scheduled workflows 
 |---|---|---|
 | 执行 | `deploy/dsa-event-local.sh` → launchd **`com.homelab.dsa-event-local`**（每小时第 7 分钟） | **主链路，已装** |
 | 配置 | `~/.config/dsa/env`（600）：原 Actions Variables + Secrets 的值 | 已建；**`FEISHU_WEBHOOK_SECRET` 待补**（机器人开了签名校验，缺它飞书回 `19021`） |
-| 库与台账 | `DATABASE_PATH=$HOME/.dsa-data/stock_analysis.db`（**和 runner 用同一个库**，K 线累积与 `event_picks.jsonl` 不断档） | 已验证 |
+| 库与台账 | `DATABASE_PATH=$HOME/dsa-data/stock_analysis.db`（**无点**，与 runner 原路径一致，K 线累积与 `event_picks.jsonl` 不断档） | 已验证（见下节：一开始我写成了 `.dsa-data`） |
 | 失败判据 | ① 非零退出 → P1；② 日志出现 `19021` → P1；③ 距上次成功 >95 min → P1；恢复推 OK；**投递失败不置位** | 已实现 |
 | 外部 dispatch | `deploy/dsa-event-dispatch.sh` + `com.homelab.dsa-event-dispatch` | **已 bootout 停用**（配额回来后也别再开，避免与本地双跑双烧 LLM） |
 | `on.schedule` | 保留在 YAML 里不删 | 意图是真的，假的是 GitHub 对 fork 的行为 |
@@ -40,6 +40,34 @@ GitHub 官方口径：*"When a public repository is forked, scheduled workflows 
 - 加 timeout 分支时把 `if` 分支写成了 `main.py`（**丢了参数与重定向**）→ 冒烟测试实际跑成
   **完整轮**（日志里是 MarketReview + full marker），且 `RUN_LOG` 压根没创建，
   `19021` 那条报警因此静默。修法是把命令写成**一份数组**两分支共用，而不是两处各写一遍。
+
+## 换执行器时我把「不断档」写成了假话（教训，别再犯）
+
+我第一版把 `DATABASE_PATH` 写成 `$HOME/.dsa-data/...`（**带点**），而 workflow 用的是
+`$HOME/dsa-data/...`（**无点**）。当时我在 commit message 与本文档里都写了
+「和 runner 同一个库、K 线与台账不断档」——**没核对路径就当已验证**。差别只在两个字符，
+靠"读自己写的说明"永远查不出来，是复跑后台账只剩 5 行（本地那 5 行）才暴露：
+两个目录各长了一份库。
+
+合并时的第二个坑：`INSERT OR IGNORE INTO stock_daily SELECT * FROM l.stock_daily`
+**一行也没导进去**——表有 `id` 主键，两份库的 id 段重叠，全部按冲突丢弃，
+而命令返回 0（SQLite 的 OR IGNORE 把丢弃当正常）。判据得是**行数与 code 集合**：
+
+```bash
+sqlite3 ~/dsa-data/stock_analysis.db \
+  "select count(*), count(distinct code), min(date)||' → '||max(date) from stock_daily"
+# 合并前 215 行 / 5 只；排除 id 后重导 → 430 行 / 10 只
+COLS=$(sqlite3 "$P" "pragma table_info(stock_daily)" | awk -F'|' '$2!="id"{printf "%s%s",(c++?",":""),$2}')
+sqlite3 "$P" "ATTACH '$L' AS l; INSERT OR IGNORE INTO stock_daily ($COLS) SELECT $COLS FROM l.stock_daily; DETACH l;"
+```
+
+台账同理：`cat ~/.dsa-data/event_picks.jsonl >> ~/dsa-data/event_picks.jsonl`（先留
+`.bak-merge`），合并后 11 行 / 2 个 run / 含 1 条门槛剔除行。旧的并行库已删，只留一份。
+
+第三个坑（同类，我自己记在 AGENTS.md 里又犯）：中文全角标点紧贴变量名会被 bash 吞进
+变量名——`log "（缺 $ALERT_CONF 或 $ALERTLIB）："` 在 `set -u` 下炸成
+`ALERTLIB�: unbound variable`，而这条正是**报警不可用时的兜底路径**，
+于是"兜底"本身是崩的。已全量改成 `${VAR}`。
 
 ## 旧的机制（外部 dispatch，已停用，保留备查）
 
