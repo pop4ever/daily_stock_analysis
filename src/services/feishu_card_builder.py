@@ -10,6 +10,7 @@ information stays accessible even when no public ``DSA_WEB_URL`` is configured).
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -130,6 +131,21 @@ def _collapsible_panel(title: str, elements: List[Dict[str, Any]], *, expanded: 
     }
 
 
+def _fold_tech_default() -> bool:
+    """技术面细节（点位/仓位/清单/归因）是否默认折叠。**这才是用户要的那一折**。
+
+    为什么不是"折叠整张卡"：一轮事件模式是 1 张事件卡 + 5 张个股卡，
+    单只 ≈8.3KB、5 张 ≈41KB，而飞书单卡上限 18.5KB——5 只必然拆成 5 条独立消息。
+    飞书**没有"折叠一条消息"的能力**，能折的只有卡片内部的面板。
+    所以这里把每张卡的技术面细节压成一个默认折叠面板，展开前只剩
+    标题 / 一句话结论 / 风险警报 / 两个可展开面板（≈4 行）。
+
+    `FEISHU_CARD_FOLD_TECH=0` 回到全展开。
+    """
+    return str(os.environ.get("FEISHU_CARD_FOLD_TECH", "1")).strip().lower() \
+        not in ("0", "false", "no", "off")
+
+
 def _ui(lang: str) -> Dict[str, str]:
     if lang == "en":
         return {
@@ -138,6 +154,7 @@ def _ui(lang: str) -> Dict[str, str]:
             "position": "Position & Discipline",
             "attribution": "Signal Attribution",
             "checklist": "Checklist",
+            "tech_panel": "Technicals & Battle Plan (Levels · Size · Checklist · Attribution)",
             "details_panel": "View Full Details (Passed Checks · Technicals · Financials · Intel)",
             "market_details_panel": "View Session Commentary",
             "leading": "Leading ",
@@ -166,6 +183,7 @@ def _ui(lang: str) -> Dict[str, str]:
             "position": "포지션 및 리스크 관리",
             "attribution": "신호 기여도",
             "checklist": "체크리스트",
+            "tech_panel": "기술 지표 · 매매 계획 (지표 · 비중 · 체크 · 근거)",
             "details_panel": "상세 보기 (통과 항목 · 기술 지표 · 재무 · 뉴스)",
             "market_details_panel": "시황 요약 펼치기",
             "leading": "강세 ",
@@ -193,6 +211,7 @@ def _ui(lang: str) -> Dict[str, str]:
         "position": "仓位与执行纪律",
         "attribution": "信号归因",
         "checklist": "检查清单",
+        "tech_panel": "技术面与作战计划（点位 · 仓位 · 清单 · 归因）",
         "details_panel": "展开完整详情（通过项 · 行情技术 · 财务 · 情报与来源）",
         "market_details_panel": "展开完整复盘摘要",
         "leading": "领涨",
@@ -216,8 +235,10 @@ def _ui(lang: str) -> Dict[str, str]:
     }
 
 
-def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: bool = False) -> List[Dict[str, Any]]:
+def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: bool = False,
+                          fold_tech: bool = False) -> List[Dict[str, Any]]:
     elems: List[Dict[str, Any]] = []
+    tech_note = ""
 
     if show_stock_heading:
         score = getattr(s, "sentiment_score", None)
@@ -252,6 +273,10 @@ def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: boo
         for r in risks:
             r_lines.append(f"• <font color='red'>{_esc_md(r)}</font>")
         elems.append({"tag": "markdown", "content": "\n".join(r_lines)})
+
+    # 从这里到「信号归因」都是"点开才看"的技术面细节；折叠时整体收进一个面板。
+    # 风险警报留在折叠线以上——折叠不许把风险提示折没。
+    tech_split = len(elems)
 
     # 2x2 Battle Plan Sniper column_set grid (neutral grey tiles + semantic <text_tag> & <font>)
     levels = list(getattr(s, "sniper_levels", ()) or ())
@@ -312,6 +337,7 @@ def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: boo
             else:
                 top_items.append(it)
         summary_s = f" · {_esc_md(checklist.summary)}" if getattr(checklist, "summary", "") else ""
+        tech_note = str(getattr(checklist, "summary", "") or "")
         if top_items:
             c_lines = [f"**▸ {ui['checklist']}**{summary_s}"]
             for it in top_items:
@@ -333,6 +359,14 @@ def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: boo
         elems.append({"tag": "markdown", "content": "\n".join(a_lines)})
 
     # Collapsible secondary details (100% full data preserved without cluttering fold!)
+    if fold_tech and len(elems) > tech_split:
+        tech = elems[tech_split:]
+        del elems[tech_split:]
+        title = ui["tech_panel"] + (f"｜{tech_note}" if tech_note else "")
+        # 有紧急风险的那只保持展开：止损位/仓位纪律在这些细节里，出事的票不能藏
+        elems.append(_collapsible_panel(
+            title, tech, expanded=bool(getattr(s, "has_urgent_risk", False))))
+
     detail_elems: List[Dict[str, Any]] = []
     if passed_items:
         p_lines = [f"• {_esc_md(it.icon)} {_esc_md(it.text)}" for it in passed_items]
@@ -738,6 +772,7 @@ def build_feishu_cards_v2(
     keyword: str = "",
     max_card_bytes: int = 18_500,
     ensure_ascii_budget: bool = True,
+    fold_tech: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
     """Build one or more Feishu Card JSON 2.0 payloads from a report ViewModel.
 
@@ -752,6 +787,7 @@ def build_feishu_cards_v2(
     size_fn = lambda c: _card_wire_bytes(c, ensure_ascii=ensure_ascii_budget)
     lang = str(getattr(viewmodel, "report_language", "zh") or "zh").strip().lower()
     ui = _ui(lang)
+    fold_tech_on = _fold_tech_default() if fold_tech is None else bool(fold_tech)
     is_dashboard = hasattr(viewmodel, "stocks")
     models_text = ", ".join(
         escaped for m in (getattr(viewmodel, "models_used", ()) or ()) if (escaped := _esc_md(m).strip())
@@ -866,7 +902,7 @@ def build_feishu_cards_v2(
             subtitle=subtitle,
             template=tmpl,
             tags=tags,
-            elements=_build_stock_elements(s, ui, show_stock_heading=False),
+            elements=_build_stock_elements(s, ui, show_stock_heading=False, fold_tech=fold_tech_on),
             web_url=web_url,
             web_cta_label=ui["open_web"],
             footer=footer,
@@ -884,7 +920,8 @@ def build_feishu_cards_v2(
     for idx, s in enumerate(stocks):
         if idx > 0:
             combined_elems.append({"tag": "hr"})
-        combined_elems.extend(_build_stock_elements(s, ui, show_stock_heading=True))
+        combined_elems.extend(_build_stock_elements(s, ui, show_stock_heading=True,
+                                                    fold_tech=fold_tech_on))
 
     tmpl = "red" if (getattr(viewmodel, "sell_count", 0) or getattr(viewmodel, "alert_count", 0)) else (
         "green" if getattr(viewmodel, "buy_count", 0) else "orange"
@@ -918,7 +955,7 @@ def build_feishu_cards_v2(
             subtitle=f"{getattr(viewmodel, 'report_date', '')} · {s.current_price} {s.change_pct}".strip(" ·"),
             template=s_tmpl,
             tags=s_tags,
-            elements=_build_stock_elements(s, ui, show_stock_heading=False),
+            elements=_build_stock_elements(s, ui, show_stock_heading=False, fold_tech=fold_tech_on),
             web_url=web_url if idx == total else "",
             web_cta_label=ui["open_web"],
             footer=footer if idx == total else "",

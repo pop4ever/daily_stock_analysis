@@ -832,12 +832,18 @@ def test_feishu_card_v2_summary_only_and_footer_escape_untrusted_markdown():
         disclaimer="*仅供参考* ~非投资建议~",
     )
     full_cards = build_feishu_cards_v2(vm_full)
-    full_md = "\n".join(
-        el["content"]
-        for card in full_cards
-        for el in card["body"]["elements"]
-        if el.get("tag") == "markdown"
-    )
+
+    def _md_of(elems):
+        """递归取 markdown——个股段落折叠成 collapsible_panel 后内容在面板里，
+        只走顶层会漏掉整段股票内容（漏了还"通过"，就是假绿）。"""
+        out = []
+        for el in elems:
+            if el.get("tag") == "markdown":
+                out.append(el["content"])
+            out.extend(_md_of(el.get("elements") or []))
+        return out
+
+    full_md = "\n".join(x for card in full_cards for x in _md_of(card["body"]["elements"]))
     full_spans = _parse_commonmark_code_spans(full_md)
     assert "600`999" in full_spans
     assert r"20%`cap\x" in full_spans
@@ -1494,12 +1500,18 @@ def test_context_sections_render_cleanly_across_all_four_rich_channels():
     assert len(feishu_cards) == 1
     body_elems = feishu_cards[0]["body"]["elements"]
     panels = [el for el in body_elems if el.get("tag") == "collapsible_panel"]
-    assert len(panels) == 1
-    panel_str = json.dumps(panels[0], ensure_ascii=False)
+    # 原断言是"恰好 1 个面板"（那时只有详情面板）。真正的意图是"这些正文段落
+    # 必须在折叠面板里、折叠线以上不许出现"，所以按面板内容断言而不是数总数。
+    assert len(panels) >= 1
+    panel_str = json.dumps(panels, ensure_ascii=False)
     top_str = json.dumps([el for el in body_elems if el.get("tag") != "collapsible_panel"], ensure_ascii=False)
     assert "###" not in json.dumps(feishu_cards, ensure_ascii=False)
     assert "阶段决策" in panel_str and "第4条冲突不可被截断" in panel_str and "2026-04-19 15:05" in panel_str
     assert "阶段决策" not in top_str
+    # 技术面默认折叠上线后的新事实：技术面面板存在、默认折叠，风险警报仍在折叠线以上
+    tech = [q for q in panels if "技术面与作战计划" in q["header"]["title"]["content"]]
+    assert len(tech) == 1 and tech[0]["expanded"] is False
+    assert "风险警报" in top_str or "⚠" in top_str
 
     # 4. Telegram HTML: zero raw ###, real line breaks preserved inside <blockquote expandable>, zero <i>
     tg_chunks = render_telegram_html_chunks(vm)
@@ -1609,3 +1621,114 @@ def test_email_card_renderer_prefers_pyinstaller_meipass_and_packaging_bundles_t
     for script_text in (win_script, mac_script):
         assert "email_report.html.j2" in script_text
         assert "report_markdown.j2" in script_text
+
+
+# ════════════════════════════════════════════════════════════════════
+# 个股「技术面」默认折叠
+# 事实前提（实测）：单只卡 ≈8.3KB，飞书单卡上限 18.5KB → 一轮 5 只 = 5 条独立消息，
+# 而飞书**没有折叠整条消息的能力**，能折的只有卡片内部面板。
+# ════════════════════════════════════════════════════════════════════
+def _five_stock_vm():
+    return _sample_dashboard(include_market=False, stocks=tuple(
+        _sample_stock(code=f"6884{i:02d}", name=f"股{i}") for i in range(5)))
+
+
+def _all_md(elems):
+    """递归取全部文字（面板里也算），用来证明折叠只挪位置不丢内容。"""
+    out = []
+    for el in elems:
+        if el.get("tag") == "markdown":
+            out.append(str(el.get("content", "")))
+        for col in el.get("columns") or []:
+            out.extend(_all_md(col.get("elements") or []))
+        out.extend(_all_md(el.get("elements") or []))
+    return out
+
+
+def _tech_panels(cards):
+    return [el for c in cards for el in c["body"]["elements"]
+            if el.get("tag") == "collapsible_panel"
+            and "技术面与作战计划" in ((el.get("header") or {}).get("title") or {}).get("content", "")]
+
+
+def _top_level_tag_count(cards, tag):
+    return sum(1 for c in cards for el in c["body"]["elements"] if el.get("tag") == tag)
+
+
+def test_feishu_v2_technicals_folded_by_default_one_card_per_stock():
+    cards = build_feishu_cards_v2(_five_stock_vm())
+    assert len(cards) == 5, "5 只塞不进一张卡（字节上限），实测每只一张"
+    panels = _tech_panels(cards)
+    assert len(panels) == 5 and all(p["expanded"] is False for p in panels)
+    # 点位网格从折叠线以上挪进面板里（不是被删）
+    assert _top_level_tag_count(cards, "column_set") == 0
+    inner = [el for p in panels for el in p["elements"] if el.get("tag") == "column_set"]
+    assert len(inner) == 10, "每只两张 column_set 都应落在技术面面板内"
+
+
+def test_feishu_v2_fold_keeps_conclusion_and_risk_above_the_fold():
+    """折叠线以上必须留：一句话结论 + 风险警报。出风险不能要靠点开。"""
+    s = replace(_sample_stock(code="688498", name="源杰科技"), one_sentence="订单直接增厚业绩")
+    cards = build_feishu_cards_v2(_sample_dashboard(
+        include_market=False, stocks=(s, _sample_stock(code="688048", name="长光华芯"))))
+    def _first_screen(elems, depth=0):
+        """折叠线以上的文字：面板（折叠区）里的内容不算，除非它默认展开。"""
+        out = []
+        for el in elems:
+            if el.get("tag") == "collapsible_panel":
+                if el.get("expanded"):
+                    out.extend(_first_screen(el.get("elements") or [], depth + 1))
+                continue
+            if el.get("tag") == "markdown":
+                out.append(str(el.get("content", "")))
+        return out
+
+    joined = "\n".join(x for c in cards for x in _first_screen(c["body"]["elements"]))
+    assert "订单直接增厚业绩" in joined
+    assert "风险警报" in joined or "⚠" in joined
+
+
+def test_feishu_v2_urgent_risk_stock_expands_technicals():
+    """有紧急风险的那只：技术面面板默认展开（止损位/仓位纪律就在这些细节里）。"""
+    vm = None   # 见下方逐只构造
+    # 单只各建一张卡：技术面面板标题不含股票名（它是"这段是什么"不是"这是谁"），
+    # 要按股票分辨就得一只一张卡，别拿面板标题猜归属
+    panels = []
+    for s in (
+        _sample_stock(code="600001", name="无害股", has_urgent_risk=False),
+        _sample_stock(code="600002", name="出事股", has_urgent_risk=True),
+    ):
+        one = build_feishu_cards_v2(_sample_dashboard(include_market=False, stocks=(s,)))
+        ps = _tech_panels(one)
+        assert len(ps) == 1
+        panels.append((s.name, ps[0]))
+    assert len(panels) == 2
+    urgent = [p for n, p in panels if n == "出事股"]
+    harm = [p for n, p in panels if n == "无害股"]
+    assert len(urgent) == 1 and urgent[0]["expanded"] is True
+    assert len(harm) == 1 and harm[0]["expanded"] is False
+
+
+def test_feishu_v2_fold_loses_no_text():
+    """最强一条：折叠与不折叠，卡片里的文字集合必须完全相同——只许挪位置。"""
+    vm = _five_stock_vm()
+    folded = build_feishu_cards_v2(vm, fold_tech=True)
+    open_ = build_feishu_cards_v2(vm, fold_tech=False)
+    a = sorted(x for c in folded for x in _all_md(c["body"]["elements"]))
+    b = sorted(x for c in open_ for x in _all_md(c["body"]["elements"]))
+    assert a == b, "折叠把内容弄丢了（少一段或多一段）"
+
+
+def test_feishu_v2_fold_can_be_disabled_by_env(monkeypatch):
+    monkeypatch.setenv("FEISHU_CARD_FOLD_TECH", "0")
+    cards = build_feishu_cards_v2(_five_stock_vm())
+    assert _tech_panels(cards) == []
+    assert _top_level_tag_count(cards, "column_set") == 10   # 回到顶层全展开
+
+
+def test_feishu_v2_fold_title_carries_checklist_summary():
+    """折叠态唯一的免费信息就是面板标题，把清单结论挤进去（通过/注意/风险计数）。"""
+    cards = build_feishu_cards_v2(_five_stock_vm())
+    titles = [p["header"]["title"]["content"] for p in _tech_panels(cards)]
+    assert all("技术面与作战计划" in x for x in titles)
+    assert any("通过" in x or "注意" in x or "风险" in x for x in titles), titles
