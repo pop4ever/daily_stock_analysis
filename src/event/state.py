@@ -26,6 +26,8 @@ from typing import Optional, Union
 
 TTL_SECONDS = 7 * 24 * 3600
 SUMMARY_SIM_THRESHOLD = 0.5
+KEYWORD_OVERLAP_MIN = 2   # 共享 ≥2 个板块关键词 = 同一题材（2026-12-23 存储长协那对）
+CODE_OVERLAP_MIN = 2      # 入选代码重合 ≥2 = 同题材重复（三层去重全挡不住时兜底）
 
 
 def state_path() -> str:
@@ -68,11 +70,14 @@ def load_pushed(path: Optional[str] = None) -> dict:
     out = {}
     for k, v in d.items():
         if isinstance(v, (int, float)):
-            out[k] = {"ts": float(v), "summary": "", "titles": []}
+            out[k] = {"ts": float(v), "summary": "", "titles": [],
+                      "keywords": [], "codes": []}
         elif isinstance(v, dict):
             out[k] = {"ts": float(v.get("ts", 0) or 0),
                       "summary": str(v.get("summary", "") or ""),
-                      "titles": list(v.get("titles", []) or [])}
+                      "titles": list(v.get("titles", []) or []),
+                      "keywords": list(v.get("keywords", []) or []),
+                      "codes": [str(c) for c in (v.get("codes", []) or [])]}
     return out
 
 
@@ -113,25 +118,62 @@ def is_pushed(event_or_fp: Union[dict, str], path: Optional[str] = None,
             return True
         if summary and entry.get("summary") and _summary_sim(summary, entry["summary"]) >= SUMMARY_SIM_THRESHOLD:
             return True
+        # 第四层：板块关键词重合 ≥2。前三层按"事件文本"判，措辞一换就全漏
+        # （17:07「存储芯片长期供应协议」与 18:07「内存芯片长期供货协议」指纹不同、
+        #  标题零交集、摘要相似度也低，但讲的是同一件事、TOP5 重合 4/5）
+        kws = _keywords(ev)
+        ek = set(entry.get("keywords", []) or [])
+        if kws and ek and len(kws & ek) >= KEYWORD_OVERLAP_MIN:
+            return True
     return False
 
 
+def _keywords(event: dict) -> set:
+    return {str(x).strip() for x in ((event or {}).get("sector_keywords") or [])
+            if str(x).strip()}
+
+
+def codes_repeat(codes, path: Optional[str] = None, now: Optional[float] = None,
+                 min_overlap: int = CODE_OVERLAP_MIN) -> Optional[str]:
+    """已推送过的某轮与本次入选代码重合 ≥ min_overlap → 返回那轮的指纹（否则 None）。
+
+    兜底第五层：关键词也可能措辞不同（「存储」vs「内存」），但**票**是同一个。
+    在 probe 里映射打分之后、返回之前查；命中就换下一个排名，不重复推。
+    """
+    cs = {str(c) for c in (codes or []) if str(c)}
+    if len(cs) < min_overlap:
+        return None
+    p = path or state_path()
+    t = now if now is not None else time.time()
+    for fp, v in load_pushed(p).items():
+        if t - float(v.get("ts", 0) or 0) >= TTL_SECONDS:
+            continue
+        if len(cs & set(v.get("codes", []) or [])) >= min_overlap:
+            return fp
+    return None
+
+
 def mark_pushed(event_or_fp: Union[dict, str], path: Optional[str] = None,
-                now: Optional[float] = None) -> None:
-    """记录已推送并顺手清理过期条目。"""
+                now: Optional[float] = None, codes=None) -> None:
+    """记录已推送并顺手清理过期条目。
+
+    `codes` = 这轮入选的股票代码：第五层去重要靠它（措辞换了但票是同一批）。
+    """
     p = path or state_path()
     t = now if now is not None else time.time()
     pushed = {k: v for k, v in load_pushed(p).items()
               if isinstance(v.get("ts"), (int, float)) and t - float(v["ts"]) < TTL_SECONDS}
     if isinstance(event_or_fp, str):
         fp = event_or_fp
-        entry = {"ts": t, "summary": "", "titles": []}
+        entry = {"ts": t, "summary": "", "titles": [], "keywords": [], "codes": []}
     else:
         ev = event_or_fp or {}
         fp = event_fingerprint(ev)
         entry = {"ts": t,
                  "summary": str(ev.get("event_summary", "") or ""),
-                 "titles": _titles(ev)}
+                 "titles": _titles(ev),
+                 "keywords": sorted(_keywords(ev)),
+                 "codes": [str(c) for c in (codes or []) if str(c)]}
     pushed[fp] = entry
     try:
         os.makedirs(os.path.dirname(p) or ".", exist_ok=True)

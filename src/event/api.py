@@ -76,13 +76,20 @@ def run_event_probe(hours: int = 6, top: int = 5, max_ranks: int = 3,
             warn(f"事件映射失败: {type(e).__name__}: {e}"
                  + (f" | raw: {raw}" if raw else ""))
             return None
+        # 第五层：措辞换了、关键词也可能换了，但入选的是同一批票（实测 4/5 相同）→
+        # 不重复推，翻下一个排名
+        from .state import codes_repeat
+        _codes = [p.get("code") for p in (res.get("picks") or []) if p.get("code")]
+        _rep = codes_repeat(_codes)
+        if _rep:
+            warn(f"候选#{rank} 与已推送 {_rep} 入选重合 ≥2（同题材重复），看下一个")
+            excludes.append(event.get("event_summary", ""))
+            continue
         ctx = _finish_event(event, res, warn)
         if ctx is not None:
             return ctx
         # 这个排名映射完啥可推的都没有 → 排除它、往后翻排名，而不是像以前那样整轮放弃
         excludes.append(event.get("event_summary", ""))
-        _record_picks(event, res, warn=warn)
-        return {"event": event, "screen": res}
     warn(f"候选事件（前 {max_ranks} 个）均已推送过，无新事件")
     return None
 

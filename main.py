@@ -1629,7 +1629,7 @@ def run_full_analysis(
                             event_fp or "-",
                         )
                         if event_fp:
-                            mark_pushed(event_ctx['event'])
+                            mark_pushed(event_ctx['event'], codes=[p.get('code') for p in (event_ctx.get('screen') or {}).get('picks') or []])
                             logger.info("[event] 已记录推送指纹: %s", event_fp)
                             _event_fp_marked[0] = True
                     else:
@@ -1704,7 +1704,7 @@ def run_full_analysis(
                 and not getattr(args, 'dry_run', False)
                 and (results or market_report)):
             from src.event.state import mark_pushed
-            mark_pushed(event_ctx['event'])
+            mark_pushed(event_ctx['event'], codes=[p.get('code') for p in (event_ctx.get('screen') or {}).get('picks') or []])
             logger.info("[event] 已记录推送指纹（兜底路径）: %s", event_fp)
 
         # 输出摘要

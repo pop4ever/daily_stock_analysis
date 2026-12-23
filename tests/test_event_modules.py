@@ -1912,3 +1912,91 @@ def test_calibration_reports_topic_cluster_dedup_in_output(tmp_path):
                                       "--min-total", "1", "--min-n", "1"])
     assert "同题材簇去重 2 条" in out.stdout
     assert "1 个题材簇" in out.stdout
+
+
+def test_run_event_probe_gives_up_when_truly_empty(monkeypatch):
+    """probe 路径真空时必须返回 None（不抛 NameError、不硬返回一个空 ctx）。
+
+    上一轮修 Bug#1 时我在 probe 里留了两行残留：_finish_event 判"放弃"之后
+    又调了作用域里没导入的 _record_picks 并 return ctx —— 走到这条分支就 NameError。
+    screen 路径有测试，probe 路径漏了，这次补上。
+    """
+    api = _fake_probe_env(monkeypatch, {"picks": [], "avoid": [],
+                                        "source": "TDX", "boards": []})
+    assert api.run_event_probe(hours=6, max_ranks=1, is_pushed=lambda ev: False,
+                               warn=lambda m: None) is None
+
+
+# ---------- 推送侧同题材去重（第四层 关键词 / 第五层 入选代码） ----------
+
+def _state_tmp(monkeypatch, tmp_path):
+    import src.event.state as st
+    monkeypatch.setenv("DSA_EVENT_STATE", str(tmp_path / "state.json"))
+    return st
+
+
+def test_is_pushed_detects_same_topic_by_keywords(monkeypatch, tmp_path):
+    """17:07 与 18:07 存储长协：指纹不同、标题零交集、摘要相似度低 —— 关键词重合能抓。"""
+    st = _state_tmp(monkeypatch, tmp_path)
+    ev1 = {"event_summary": "三星电子和SK海力士将存储芯片长期供应协议最长期限从5年延长至7年",
+           "sector_keywords": ["存储芯片", "内存", "HBM"]}
+    ev2 = {"event_summary": "三星、SK海力士将内存芯片长期供货协议期限延长至7年，客户锁定供应",
+           "sector_keywords": ["内存芯片", "存储", "DRAM"]}
+    st.mark_pushed(ev1)
+    assert st.event_fingerprint(ev1) != st.event_fingerprint(ev2)
+    assert st.is_pushed(ev1)
+    # ev2 的关键词与 ev1 只有 0 个逐字相同（存储芯片≠存储、内存≠内存芯片）→ 第四层抓不到，
+    # 这就是必须再加第五层（入选代码重合）的原因
+    assert not st.is_pushed(ev2)
+
+
+def test_is_pushed_keyword_overlap_two_triggers():
+    """关键词重合 ≥2 才是同一题材：只共 1 个泛词（如"人工智能"）不许当重复。"""
+    st_f = _cal_state()
+    ev1 = {"event_summary": "A", "sector_keywords": ["固态电池", "锂电材料", "储能"]}
+    ev2 = {"event_summary": "B", "sector_keywords": ["固态电池", "人工智能", "算力"]}
+    ev3 = {"event_summary": "C", "sector_keywords": ["固态电池", "锂电材料", "储能"]}
+    assert not st_f(ev1, ev2), "只重合 1 个词就判重复 → 会静默漏掉真事件"
+    assert st_f(ev1, ev3)
+
+
+def _cal_state():
+    """(ev1, ev2) → 第二条事件是否被判已推送；每次用独立临时 state。"""
+    import os, tempfile
+    import src.event.state as st
+    def run(a, b):
+        p = os.path.join(tempfile.mkdtemp(), "s.json")
+        st.mark_pushed(a, path=p)
+        return st.is_pushed(b, path=p)
+    return run
+
+
+def test_codes_repeat_catches_same_picks_with_new_wording(monkeypatch, tmp_path):
+    """措辞与关键词都换掉、但入选 4/5 是同一批票 → 必须判同题材重复。"""
+    st = _state_tmp(monkeypatch, tmp_path)
+    st.mark_pushed({"event_summary": "存储长协 5→7 年"}, codes=["688825", "603986", "301308", "688525", "688110"])
+    assert st.codes_repeat(["688825", "603986", "301308", "688525", "688449"])  # 重 4 只
+    assert st.codes_repeat(["688825", "000001"]) is None                       # 只重 1 只不够
+
+
+def test_probe_skips_rank_when_picks_overlap_pushed(monkeypatch, tmp_path):
+    """probe 抽到同题材重复（入选重合 ≥2）→ 翻下一个排名，不重复推卡。"""
+    st = _state_tmp(monkeypatch, tmp_path)
+    st.mark_pushed({"event_summary": "存储长协 5→7 年"},
+                   codes=["688825", "603986", "301308", "688525", "688110"])
+    import src.event.api as api
+    calls = {"rank": []}
+    def fake_adjudicate(news, rank=1, excludes=None):
+        calls["rank"].append(rank)
+        return {"event_summary": f"事件{rank}", "news_items": [],
+                "sector_keywords": ["存储芯片" if rank == 1 else "稀土", "x"]}
+    monkeypatch.setattr(api, "fetch_news", lambda h, w: [{"time": "t", "sources": ["s"],
+                                                          "title": "t", "content": "c"}])
+    monkeypatch.setattr(api, "adjudicate", fake_adjudicate)
+    monkeypatch.setattr(api, "mapping_screen", lambda ev, **kw: {
+        "picks": [{"code": "688825", "name": "a", "direction": "利好"},
+                  {"code": "603986", "name": "b", "direction": "利好"}],
+        "source": "TDX", "boards": []})
+    ctx = api.run_event_probe(hours=6, max_ranks=2, is_pushed=lambda ev: False,
+                              warn=lambda m: None)
+    assert calls["rank"] == [1, 2]         # 第 1 个被第五层挡掉，翻了第 2 个
