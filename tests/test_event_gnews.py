@@ -315,3 +315,26 @@ def test_link_to_publisher_is_resolved(monkeypatch):
     it = {"link": "https://news.google.com/rss/articles/CBMi"}
     gnews.link_status(it, timeout=1)
     assert it.get("link_resolved") == "https://www.wsj.com/markets/xyz"
+
+
+def test_default_sites_exclude_domains_measured_as_unusable(monkeypatch):
+    """站点清单是按实测定的，别让后人凭印象加回来（加错不会报错，只会静默少数据）。
+
+    2026-12-24 实测：hkej.com 100 条里 97 条标题塌成站点名（整站不可用）；
+    thestandard.com / hkcd.com / ejinsight.com 在 Google News 索引 0 条
+    ——写进清单只会造出「配了 5 个源、实际只有 3 个」的假象。
+    """
+    # 走 sites() 这个**真入口**：DEFAULT_SITES 存的是逗号字符串，
+    # 对它直接 set() 会拆成字符集合，断言就变成必然为真的假哨兵（我自己就踩过）。
+    # 必须显式清掉 env：sites() 优先读 GNEWS_SITES_*，而本文件的 autouse fixture
+    # 每次都设了它 → 不清就等于测的是 env 覆盖路径，**默认清单写错也不会红**
+    # （第一版就是这么绿的，是我加回 hkej.com 做变异才暴露）。
+    monkeypatch.delenv("GNEWS_SITES_HK", raising=False)
+    monkeypatch.delenv("GNEWS_SITES_US", raising=False)
+    hk, us = gnews.sites("hk"), gnews.sites("us")
+    assert hk and us, "清掉 env 后取不到默认清单 = 测的还是别的东西"
+    for bad in ("hkej.com", "thestandard.com", "hkcd.com", "ejinsight.com", "seekingalpha.com"):
+        assert bad not in hk, bad
+        assert bad not in us, bad
+    assert "scmp.com" in hk and {"wsj.com", "bloomberg.com"} <= set(us)
+    assert all("." in s and " " not in s for s in hk + us)   # 清单形状：纯域名、无空格

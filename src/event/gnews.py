@@ -29,9 +29,20 @@ from typing import Dict, List, Optional, Tuple
 
 # 站点清单按市场分开（env 可覆盖，逗号分隔）。
 # 只放**标题就够读**的财经媒体；付费墙媒体在此层只取标题，不取正文。
+# 站点清单**逐个实测过标题质量**（2026-12-24，`parse_feed` 后统计退化率）：
+#   美股：wsj 0%/100 条 · bloomberg 0%/100 · ft 2%/100 · barrons 0%/100 ·
+#         marketwatch 0%/100 · cnbc 0%/100 · reuters 0%/100
+#   港股：scmp 1%/100 · hongkongfp 0%/7 · caixinglobal 0%/12 · yicaiglobal 0%/29
+# 已剔除并**别再顺手加回来**的：
+#   hkej.com（信報）——100 条里 97 条标题只有「 - 站点名」，整站不可用；
+#   thestandard.com / hkcd.com / ejinsight.com —— Google News 索引 0 条，
+#     写进清单只会造出「配了 5 个源、实际只有 3 个」这种假象。
+# seekingalpha 实测 100 条但多为观点/收益文，会污染事件裁决，故意不收。
+# 港股这一层仍偏薄（且 Caixin/Yicai 是中国宏观向）：真正的港股专属中文正文
+# 等 NAS 上的 RSSHub（智通财经等路由）补，本层只做发现。
 DEFAULT_SITES = {
-    "us": "wsj.com,bloomberg.com,barrons.com,ft.com",
-    "hk": "scmp.com,hkej.com,hongkongfp.com,ejinsight.com",
+    "us": "wsj.com,bloomberg.com,ft.com,barrons.com,marketwatch.com,cnbc.com,reuters.com",
+    "hk": "scmp.com,hongkongfp.com,caixinglobal.com,yicaiglobal.com",
 }
 _UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 _CACHE: Dict[str, Tuple[float, List[dict]]] = {}
