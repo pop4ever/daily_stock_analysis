@@ -48,6 +48,29 @@ skip 都带 reason（`pytest -rs` 可见原因与后果），不是裸 skip。
 ```
 `ci.yml:179` 用的就是 `${files[@]+"${files[@]}"}` 这个写法。
 
+## 两份评审里**不成立**的一条（别跟着改）
+
+架构评审声称「fork 的 `on.schedule` 实测在触发：Network Smoke 连续 5 天 success，
+所以『fork schedule 0 次触发』的旧结论需复核」。**实测它是错的**：
+
+```bash
+gh workflow list -R pop4ever/daily_stock_analysis --all --json name,state
+#   disabled_fork  Network Smoke  <- .github/workflows/network-smoke.yml
+gh run list -R pop4ever/daily_stock_analysis --limit 60 --json event
+#   push ×43  workflow_dispatch ×17          ← 0 条 schedule
+gh run list -R pop4ever/daily_stock_analysis --event schedule --limit 20   # 空
+```
+
+它跑了 28 次工具调用，但**工具调用次数不为 0 不等于每条结论都跑过**——
+这句是唯一没有输出佐证的一句，而它恰好会拆掉「定时为何要外置」的地基。
+
+不过它指出的两个**仓库内事实成立**（已核）：`network-smoke.yml` 两处
+`continue-on-error: true`（失败不红），且全仓只有 2 个文件带 `pytest.mark.network`、
+fundamental adapter **一条真网用例都没有** → 「东财字段形状变了谁能发现」目前无人值班。
+加上该 workflow 在 fork 里是 `disabled_fork`，这条哨兵路目前是**双重死**（不跑 + 跑了也不红）。
+**未做**（留作下一件事）：给 fundamental adapter 加一条 network 标记的形状 canary
+（真调一次，断言列集合 == 快照），并把那步改成阻塞或失败推 ntfy。
+
 ## 还没核完的（别当已验）
 
 - B2（BSD/GNU grep 退出码方言）那条的**逐条断言与 stdout** 未单独比对过。
@@ -108,8 +131,11 @@ stdout='No docs/fixture contract test files matched; skipping pytest.'
   if [ "$grep_rc" -eq 1 ]; then echo "No ... matched; skipping"; exit 0
   elif [ "$grep_rc" -ne 0 ]; then echo "Failed to discover ..." >&2; exit "$grep_rc"; fi
   ```
-  测试构造的是「`tests/` 目录不存在」应当算**真错误**。GNU grep（ubuntu）对此退 **2**；
-  **BSD grep（macOS）退 1** —— 于是 macOS 上被判成"没匹配到、正常跳过"，退 0。
+  测试构造的是「`tests/` 目录不存在」应当算**真错误**。
+  ~~GNU grep（ubuntu）对此退 **2**；BSD grep（macOS）退 1~~
+  → **机制写错了（`0ff7d20` 已改）**：真触发条件是 **BSD grep 带 `--include` 时**目录不存在退 1
+  （不带 `--include` 才退 2）——我最初按「GNU 退 2/BSD 退 1」写方案，被对抗评审用实测推翻。
+  于是 macOS 上被判成"没匹配到、正常跳过"，退 0。
   同一个 workflow 在两个平台上语义不一致：真实场景是「tests 目录被误删/路径写错」，
   在 macOS 上会被**静默跳过**而不是报错。
 - **修法**：不依赖 grep 的退出码方言，先显式判断前置条件：
@@ -127,7 +153,14 @@ stdout='No docs/fixture contract test files matched; skipping pytest.'
 
 ---
 
-## C 组（5 条）—— 真联网集成测试，本机网络到东财不通/被限流
+## C 组（5 条）—— ~~真联网集成测试，本机网络到东财不通/被限流~~ → **实为拦截点漂移（诊断已作废）**
+
+> 🔴 **本节诊断是错的，修法已作废。** 真因：这 5 条**本来就是离线测试**（写了 monkeypatch），
+> 而 `akshare==1.20.37` 把请求边界从顶层 `requests.get` 移进了 `akshare.utils.http` →
+> 旧 patch 拦不到，真请求从缺口漏出（所以会看到 Push2 限流/RemoteDisconnected，
+> 而 `calls == []` 才是指纹）。**以 `ed84a43` 为准**（拦截点对准 `Session.request` 汇聚点
+> + autouse 离线总闸，报错文案自带诊断）。本节提议的 `DSA_ALLOW_NETWORK` 门
+> **从未实现**（`grep -rn DSA_ALLOW_NETWORK tests/ .github/ src/` 零命中），别去找它。
 
 `tests/test_fundamental_adapter_contracts.py` 里 5 条 `*_real_akshare_*`：
 
@@ -160,6 +193,13 @@ requests.exceptions.ConnectionError: ('Connection aborted.', RemoteDisconnected(
 ---
 
 ## D 组（5 条）—— 上游测试假设 Linux 路径/工具语义（最需要你拍板的一组）
+
+> 🔴 **本节的 D-A/D-B/D-C 三条都不是落地方案。** 实现走了第四条：运行时能力探针
+> `_mktemp_honors_tmpdir()`（`cc08931`）。两个已被实测推翻的句子：
+> ①「rc=99 是脚本静默退出，是真缺陷」——错，rc=99 是**测试自带的假 npm shim `exit 99`**
+> （`tests/test_web_auth_smoke_isolation.py:1004`），要修的产品缺陷不存在；
+> ②下方「不动上游文件」——也错，探针与 4 处装饰器就加在上游测试文件里
+> （`:205/:558/:783/:984`），这是刻意接受的 rebase 冲突面。
 
 `tests/test_web_auth_smoke_isolation.py`，来自**上游** commit `07f4cdb`（作者 GitPupil），
 不是我们写的。三条可辨识的症状：
