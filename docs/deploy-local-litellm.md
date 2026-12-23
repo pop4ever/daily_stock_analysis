@@ -227,3 +227,33 @@ DSA 侧的两个事实配合成了这个结果：
 
 另外保留那条取证教训：各后端「4/4 合规」的微测**无效**，探针输出太短既没触到 token 上限、
 也没进入长报告才会出现的截断区间。这类合规率必须用真实量级的输出测。
+
+## 本地跑事件模式（`--event-screen`）要 export 的东西
+
+仓库里**没有 `.env`**（key 不进仓），所以本地直接跑会出现一个很误导的现象：
+事件选股整段跑通、台账落盘、卡片生成，但 `Succeeded: 0, failed: 5`，
+日志里是 `LLM API Key 未配置`（`src/analyzer.py`）。
+
+那不是事件代码坏了——**事件链和个股链读的是两套 LLM 配置**：
+
+| 链路 | 配置来源 |
+|---|---|
+| 事件链（选板/粗筛/打分/深挖）`src/event/llm.py` | `LITELLM_BASE_URL` / `LITELLM_API_KEY`（默认 `http://192.168.1.41:4001/v1`） |
+| 个股链 `src/analyzer.py` | `GEMINI/ANTHROPIC/OPENAI_API_KEY`，或自定义渠道 `LLM_CHANNELS=custom` + `LLM_CUSTOM_*`（Actions 那边是 GitHub Variables + Secret `LLM_CUSTOM_API_KEY`） |
+
+本地复刻 Actions 的配置：
+
+```bash
+cd ~/projects/dsa-fork
+LLM_CHANNELS=custom LLM_CUSTOM_ENABLED=true LLM_CUSTOM_PROTOCOL=openai \
+LLM_CUSTOM_BASE_URL=http://192.168.1.41:4001/v1 LLM_CUSTOM_MODELS=qwen3.8-flash-next-fast \
+LLM_CUSTOM_API_KEY="$LITELLM_API_KEY" \
+~/dsa-venv/bin/python main.py --event-screen --no-market-review --force-run --no-notify
+```
+
+`--no-notify` 别省：不加会真推飞书（个股报告 + 事件卡片各一次）。
+`--force-run` 也要：否则启动去重门会跳过当日已跑过的清单。
+
+判据别看 `Succeeded` 一行就完事，事件链要单独核这几行（都在 stdout）：
+`打分采样 N/N 次`、`Top5 合成排序: 代码:分数(出现x/x次) …`、`事件台账追加 N 条`、
+估值降级时是 `TQ Local 不可达…改用腾讯备源`（**降级不是失败**，5/5 仍能拿到 px）。
