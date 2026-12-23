@@ -809,3 +809,48 @@ def test_docs_contract_tests_step_fails_when_tests_dir_is_unreadable(tmp_path: P
     )
     assert "Failed to discover docs/fixture contract tests" in res.stderr
     assert "UNEXPECTED_PYTEST_CALL" not in res.stderr
+
+
+def test_docs_contract_tests_step_fails_when_a_single_test_file_is_unreadable(tmp_path: Path) -> None:
+    """目录可读、**单个测试文件**不可读：这是 `-gt 1` 唯一承重的场景。
+
+    实测（macOS BSD grep 2.6.0，带 --include）：
+        grep: tests/test_locked.py: Permission denied
+        tests/test_ok.py          ← 仍然吐出匹配
+        rc=2
+    于是「部分文件根本没被扫到」会伪装成一次正常的发现结果。
+    -d/-r 前置在这里为真（目录可读），只有 `-gt 1` 会拦住。
+    """
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("Bash is required")
+    if os.geteuid() == 0:
+        pytest.skip("root 无视权限位")
+
+    docs_job = _workflow(".github/workflows/ci.yml")["jobs"]["docs-contract-tests"]
+    step = next(s for s in docs_job["steps"] if s.get("name") == "✅ Docs and fixture contract tests")
+    tdir = tmp_path / "tests"
+    tdir.mkdir()
+    (tdir / "test_ok.py").write_text("DOCS_REF = 'docs/ok.md'\n", encoding="utf-8")
+    locked = tdir / "test_locked.py"
+    locked.write_text("DOCS_REF = 'docs/locked.md'\n", encoding="utf-8")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "python").write_text(
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    (fake_bin / "python").chmod(0o755)
+    locked.chmod(0o000)
+    try:
+        res = subprocess.run(
+            [bash, "-euo", "pipefail", "-c", step["run"]],
+            cwd=tmp_path, env=os.environ | {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+            capture_output=True, text=True, timeout=60,
+        )
+    finally:
+        locked.chmod(0o644)
+
+    assert res.returncode >= 2, (
+        "只扫到部分文件时必须失败（否则漏扫的契约测试静默失踪）；"
+        f"实际 rc={res.returncode} stdout={res.stdout!r} stderr={res.stderr!r}"
+    )
+    assert "Failed to discover docs/fixture contract tests" in res.stderr
