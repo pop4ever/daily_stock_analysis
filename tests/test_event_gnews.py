@@ -110,3 +110,65 @@ def test_live_google_news_returns_items():
     r = gnews.fetch("us", warn=lambda m: None, timeout=25)
     assert r["usable"], f"取数失败：{r['site_errors']}"
     assert r["items"], "usable 但没有条目——判据漏了"
+
+
+# ---------- 去重键（#16：截断会静默删真新闻） ----------
+
+def test_same_prefix_different_stories_are_not_merged(monkeypatch):
+    """真实形状：信報每条标题都以「- 《信報》數碼平台」结尾，Google 还把副标题拼在前面。
+
+    上一版键取归一化后前 80 字符 → 这类条目全被并成一条，HK 200 条吃掉 99 条。
+    丢数据的一方永远不会抱怨，所以这条必须钉死。
+    """
+    tails = "- 《信報》數碼平台"
+    titles = [f"港股三日回升 科技股領漲 成交縮減 {tails}",
+              f"特首談施政報告 聚焦房屋與人才 {tails}",
+              f"人民銀行下调MLF利率 市場意外 {tails}"]
+
+    def same(url, timeout):
+        return _xml(titles)
+    monkeypatch.setenv("GNEWS_SITES_US", "hkej.com")
+    monkeypatch.setattr(gnews, "_fetch", same)
+    r = gnews.fetch("us", warn=lambda m: None)
+    assert len(r["items"]) == 3, f"同前缀不同新闻被误合并，只剩 {len(r['items'])} 条"
+    assert r["dup_n"] == 0 and r["dup_suspicious"] is False
+
+
+def test_real_duplicate_still_merged(monkeypatch):
+    def same(url, timeout):
+        return _xml(["Fed splits on rate path"])
+    monkeypatch.setattr(gnews, "_fetch", same)
+    r = gnews.fetch("us", warn=lambda m: None)
+    assert len(r["items"]) == 1 and r["dup_n"] == 1 and r["dup_rate"] == 0.5
+
+
+def test_high_dup_rate_raises_suspicion_not_silence(monkeypatch):
+    """去重率超阈值 = 去重逻辑在误伤，必须喊出来（静默丢新闻不可接受）。
+
+    用**单站**构造，不依赖跨站行为：同一站返回 6 条、其中 5 条同名 → 去重率 5/6。
+    """
+    def feed(url, timeout):
+        return _xml(["事件甲 被重复索引", "事件甲 被重复索引", "事件甲 被重复索引",
+                     "事件甲 被重复索引", "事件甲 被重复索引", "事件乙 独有"])
+    msgs = []
+    monkeypatch.setenv("GNEWS_SITES_US", "wsj.com")
+    monkeypatch.setattr(gnews, "_fetch", feed)
+    r = gnews.fetch("us", warn=msgs.append)
+    # 6 条里 5 条同名：第一条算"保留"，所以 dup=4、rate=4/6
+    assert r["dup_n"] == 4 and r["dup_rate"] == round(4 / 6, 4), \
+        f"实际 dup={r['dup_n']} rate={r['dup_rate']}"
+    assert r["dup_suspicious"] is True, f"超阈值没置位：rate={r['dup_rate']}"
+    assert any("去重率" in m for m in msgs), f"超阈值没 warn：{msgs}"
+    assert len(r["items"]) == 2 and r["per_site"] == {"wsj.com": 6}
+
+
+def test_dup_rate_below_threshold_stays_quiet(monkeypatch):
+    """阈值内不许乱报警，否则这条告警很快被当噪音忽略（又是一种假哨兵）。"""
+    def feed(url, timeout):
+        return _xml(["事件甲", "事件甲", "事件乙", "事件丙", "事件丁", "事件戊"])
+    msgs = []
+    monkeypatch.setenv("GNEWS_SITES_US", "wsj.com")
+    monkeypatch.setattr(gnews, "_fetch", feed)
+    r = gnews.fetch("us", warn=msgs.append)
+    assert r["dup_n"] == 1 and r["dup_rate"] == round(1 / 6, 4)
+    assert r["dup_suspicious"] is False and not any("去重率" in m for m in msgs)

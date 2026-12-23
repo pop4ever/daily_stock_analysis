@@ -41,6 +41,15 @@ _TAG_RE = {"title": re.compile(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>"
            "source": re.compile(r"<source[^>]*>(.*?)</source>", re.S)}
 
 
+def _norm_title(title: str) -> str:
+    """去重键：归一化**完整**标题，绝不截断。
+
+    截断会把「同格式不同新闻」并成一条（实测信報每条标题都带「- 《信報》數碼平台」后缀，
+    取前 80 字符 → HK 200 条被吃掉 99 条）。长度在这里不是成本问题：一轮最多几百条。
+    """
+    return re.sub(r"[^\w\u4e00-\u9fff]+", "", str(title or "").lower())
+
+
 def sites(market: str) -> List[str]:
     raw = os.environ.get(f"GNEWS_SITES_{market.upper()}", "").strip() or DEFAULT_SITES.get(market, "")
     return [s.strip().lower() for s in raw.split(",") if s.strip()]
@@ -117,15 +126,30 @@ def fetch(market: str, warn=print, timeout: float = 20.0,
 
     # 跨站点去重：Google News 同一事件常被 wsj/bloomberg/ft 各索引一条，
     # 不去重会让"同题材灌水"从台账一路灌到校准的 n（本仓同类错误已犯过一次）。
+    #
+    # 🔴 键**不能截断**。上一版取归一化后前 80 字符，实跑 HK（scmp+hkej）
+    # 200 条里报了 99 条重复——SCMP 英文与信報中文之间不可能有 99 条真重复。
+    # 真相是信報每条标题都以「… - 《信報》數碼平台」结尾、Google 又把副标题拼在前面，
+    # 前 80 字符高度相同 → **看着像去重在工作，实际在静默删真新闻**，
+    # 而这正是最坏的一类 bug：丢数据的那一方永远不会抱怨。
     seen, deduped, dup_n = set(), [], 0
     for it in items:
-        key = re.sub(r"[^\w\u4e00-\u9fff]+", "", (it.get("title") or "").lower())[:80]
+        key = _norm_title(it.get("title") or "")
         if key and key in seen:
             dup_n += 1
             continue
         seen.add(key)
         deduped.append(it)
+    raw_total = len(items)
     items = deduped
+    dup_rate = (dup_n / raw_total) if raw_total else 0.0
+    # 去重率闸：超过阈值不是"效果好"，而是**去重逻辑本身在误伤**。
+    # 静默丢新闻比留几条重复严重得多——重复只是多看一遍，丢了就永远不知道少过。
+    thr = float(os.environ.get("GNEWS_DUP_RATE_MAX", "0.3") or 0.3)
+    dup_suspicious = dup_rate > thr
+    if dup_suspicious:
+        warn(f"[gnews] 去重率 {dup_rate:.0%}（{dup_n}/{raw_total}）超阈值 {thr:.0%} → "
+             f"疑似误伤不同新闻，请核对站点标题格式（不是「新闻少」）")
 
     maxage = _max_age_min() * 60
     fresh, stale_n = [], 0
@@ -142,7 +166,8 @@ def fetch(market: str, warn=print, timeout: float = 20.0,
     stale = bool(newest is None) or (newest is not None and now - newest > maxage)
     usable = len(errs) < max(1, len(per_site)) and (not stale or os.environ.get("GNEWS_ALLOW_STALE") == "1")
     return {"items": fresh, "per_site": per_site, "site_errors": errs,
-            "stale_n": stale_n, "dup_n": dup_n, "stale": stale, "usable": usable,
+            "stale_n": stale_n, "dup_n": dup_n, "dup_rate": round(dup_rate, 4),
+            "dup_suspicious": dup_suspicious, "stale": stale, "usable": usable,
             "market": market}
 
 
