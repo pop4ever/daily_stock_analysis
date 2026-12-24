@@ -231,3 +231,18 @@
 
 **结论**：门本身有价值（省钱是真数），但按原稿上线会得到"省钱 + 一个永远空的反馈闭环 +
 一个走不到的升级放行 + 一个没依据的阈值"。§7 已逐条堵死，开工以 §7 为准。
+
+
+---
+
+## 8. 已实施（直接开闸，`EVENT_GATE_PROFILE` 未做、以 env 开关代替）
+
+- 门判据落地于 `mapping.gate_decide()` + `mapping.event_signals()`（纯函数、零 LLM）；
+  裁决输出加 `impact_tier`(三档)/`is_sudden`/`gate_why`，prompt 内嵌 rubric。
+- 位置：粗筛+接地之后、**打分之前**；被挡走裁剪链落 `~/dsa-data/event_quiet.jsonl`
+  （含 code+px 锚，供两周后 blocked 臂校准）。
+- probe：quiet → 下一排名；main.py：quiet → 静默退出**不回退常规清单**。
+- 开关：`EVENT_GATE_OFF=1` 回旧行为。观察队列每日摘要、升级复查（已推事件信号跃迁）、
+  `event_gate_calibration.py`、连续 24h 全拦 P1 → **未做**（下批）。
+- 验证：单测 141 passed；全量 `-m "not network"` 见提交说明；
+  变异自证 6/6 全红（门恒放行/unknown 放行后门/victim 闸删/价格锚丢/probe 不认 quiet/main 分支拆）。
