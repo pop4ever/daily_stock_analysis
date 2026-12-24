@@ -113,6 +113,24 @@ log "本轮 rc=$rc 日志=$RUN_LOG"
 pushed=0
 grep -q "事件卡片已单独推送" "$RUN_LOG" 2>/dev/null && pushed=1
 if [ "$pushed" = "1" ]; then log "已推送事件卡片"; fi
+
+# ── 观察队列看门狗（判定逻辑在 scripts/event_quiet_watch.py，全部有单测）──
+QW="$REPO_DIR/scripts/event_quiet_watch.py"
+if [ -f "$QW" ]; then
+  # 08 点轮：昨日被挡摘要（一天最多一条——本脚本每轮跑，按小时闸住）
+  if [ "$(date +%H)" = "08" ] && [ ! -f "$STATE_DIR/digest-$(date +%F).done" ]; then
+    DIGEST="$("$VENV_PY" "$QW" digest 2>/dev/null || true)"
+    if [ -n "$DIGEST" ]; then alert_or_log P2 "DSA 观察队列日报" "$DIGEST" && touch "$STATE_DIR/digest-$(date +%F).done"; fi
+  fi
+  # 近24h 全拦（拦≥8 且放 0）→ 门/rubric 坏了，给回退路
+  PUSHED24="$({ grep -h "门控=放行" "$LOG_DIR"/*.log 2>/dev/null || true; } | awk -v d="$(date -v-24H +%F 2>/dev/null || date -d '24 hours ago' +%F)" 'index($0,d)' | wc -l | tr -d ' ')"
+  AB="$("$VENV_PY" "$QW" allblock 2>/dev/null || true)"
+  if [ -n "$AB" ] && [ "$PUSHED24" = "0" ]; then
+    if [ "$(cat "$STATE_DIR/allblock.seq" 2>/dev/null)" != "$(date +%F-%H)" ]; then
+      alert_or_log P1 "DSA 事件门 24h 全拦" "$AB" && echo "$(date +%F-%H)" > "$STATE_DIR/allblock.seq"
+    fi
+  fi
+fi
 # 飞书签名失败是很典型的静默故障，单独抓出来
 if grep -q "19021\|sign match fail" "$RUN_LOG" 2>/dev/null; then
   log "⚠️ 飞书签名失败(19021)：FEISHU_WEBHOOK_SECRET 不对或缺少"
