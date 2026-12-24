@@ -2284,3 +2284,14 @@ def test_at_a_glance_shows_review_flag_only_when_needed():
     head = event_context_markdown(ctx).split("## 📰")[0]
     assert head.count("👤") == 1, f"需人工标记数不对：{head}"
     assert "👤方向复核不一致" in head and "干净" in head
+
+
+def test_card_uses_the_same_unstable_threshold_as_scoring():
+    """"位次不稳"只能有一个阈值。卡片曾自带 15.0、打分层是 10 →
+    同一只票会出现"详讲说稳、一眼版说要人工"。改任一处都必须红。"""
+    from src.event import api as ev_api
+    from src.event import mapping
+    assert ev_api.UNSTABLE_SPREAD is mapping.UNSTABLE_SPREAD, "卡片自带了第二个阈值"
+    # 边界：极差 == 阈值时**不算**不稳（代码用 >，不是 >=）
+    assert ev_api.human_review(_pick(benefit_spread=mapping.UNSTABLE_SPREAD)) == ""
+    assert "位次不稳" in ev_api.human_review(_pick(benefit_spread=mapping.UNSTABLE_SPREAD + 0.1))

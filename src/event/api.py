@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Callable, Optional
 
 from .discovery import adjudicate, fetch_news
-from .mapping import screen as mapping_screen
+from .mapping import screen as mapping_screen, UNSTABLE_SPREAD
 
 
 def run_event_screen(hours: int = 6, top: int = 5, rank: int = 1,
@@ -202,8 +202,9 @@ def _val_line(p: dict) -> str:
 
 
 DIR_LABEL = {"利好": "✅利好", "利空": "⛔利空", "中性": "⚪中性", "多空分化": "⚠️方向分歧"}
-# 采样极差超过这个值，5 只的相对位次在两次跑之间就可能互换（与详讲段"位次不稳"同口径）
-SPREAD_UNSTABLE = 15.0
+# 位次不稳的阈值**必须与打分层同一个常量**（`mapping.UNSTABLE_SPREAD`）。
+# 我第一版在卡片里自带 15.0，而打分层是 10 → 同一只票"详讲说稳、一眼版说要人工"。
+# 同一个概念两份口径 = 必然分叉，这里直接引用，不再定义第二个数。
 
 
 def direction_label(p: dict) -> str:
@@ -235,7 +236,7 @@ def human_review(p: dict) -> str:
         return "👤主营未验真"
     if int(p.get("n_samples") or 1) < 2:
         return "👤单次采样"
-    if float(p.get("benefit_spread") or 0) >= SPREAD_UNSTABLE:
+    if float(p.get("benefit_spread") or 0) > UNSTABLE_SPREAD:
         return "👤位次不稳"
     return ""
 
