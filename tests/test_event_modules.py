@@ -2374,8 +2374,10 @@ def test_screen_quiet_chain_skips_scoring_and_carries_price_anchor(monkeypatch):
     monkeypatch.setattr(mapping, "load_concept_map", lambda warn=None: None)
     monkeypatch.setattr(mapping, "_sina_fallback", lambda warn=None: None)
     import src.event.valuation as val
+    # mock 用**真实字段名**（实测 fetch_valuation 返回 px/pe_ttm/mcap_yi，没有 "price"）。
+    # 上一版 mock 自造了 "price" 键 → 生产读 .get("price") 全空也测不出（mock 替生产答题）。
     monkeypatch.setattr(val, "fetch_valuation",
-                        lambda codes, warn=None: {"600001": {"price": 10.5, "mcap_yi": 800}})
+                        lambda codes, warn=None: {"600001": {"px": 10.5, "mcap_yi": 800, "pe_ttm": 12.3}})
     ev = {"event_summary": "行业协会开座谈会", "impact_tier": "轻微", "buy_side": "x",
           "news_items": [{"source": "财联社", "title": "协会座谈", "content": "无金额"}]}
     res = mapping.screen(ev, top=5, min_cands=8, warn=lambda m: None)  # 0 会绕过提名兜底→池空

@@ -840,7 +840,7 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
                 "source": src_label, "boards": boards, "picks": [], "avoid": [],
                 "dropped_valuation": [], "prots_missing": 0,
                 "quiet_cands": [{"code": c.get("code"), "name": c.get("name"),
-                                 "px": (vq.get(c.get("code")) or {}).get("price"),
+                                 "px": (vq.get(c.get("code")) or {}).get("px"),  # 真字段名是 px（不是 price）
                                  "mcap_yi": (vq.get(c.get("code")) or {}).get("mcap_yi"),
                                  "pe_ttm": (vq.get(c.get("code")) or {}).get("pe_ttm")}
                                 for c in cands[:15]]}
