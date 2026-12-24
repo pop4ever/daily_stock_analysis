@@ -86,6 +86,8 @@ def build_records(event: dict, screen: dict, run_date: str = "") -> List[dict]:
                 "category": ev.get("category", ""),
                 # 事件级方向（整条事件的定性）
                 "direction": ev.get("direction", ""),
+                "impact_tier": ev.get("impact_tier", ""),
+                "gate_why": ev.get("gate_why", ""),
                 # 每只票自己的方向：G1 硬闸判的是这个。以前只有事件级 → 台账答不了
                 # 「这只当时被判利空吗」
                 "p_direction": p.get("direction", ""),

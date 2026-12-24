@@ -1207,6 +1207,11 @@ def run_full_analysis(
                 top=getattr(args, 'event_top', 5),
                 warn=_warn,
             )
+        if event_ctx and event_ctx.get('gate') == 'quiet':
+            # 事件低于门阈值（精简版）→ 静默。**不回退常规清单**——
+            # 回退等于把"事件卡过载"换成"常规清单过载"，用户痛点没解决（审核必改#3）。
+            logger.info("[event] 低于事件门阈值（精简版）→ 已落观察队列，静默退出")
+            return True
         if event_ctx:
             event_fp = event_fp or event_fingerprint(event_ctx['event'])
             stock_codes = [p['code'] for p in event_ctx['screen']['picks']]

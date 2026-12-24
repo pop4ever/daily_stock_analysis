@@ -7,6 +7,7 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _no_live_llm(monkeypatch):
+    monkeypatch.setenv("EVENT_GATE_OFF", "1")  # 门默认关：旧测试测链路，门由专门测试测
     """离线测试一律关掉方向复核的外呼。
 
     不是图快（虽然确实从 41.9s 回到 1s）：开着的话 screen 测试会真打 LiteLLM，
@@ -2295,3 +2296,120 @@ def test_card_uses_the_same_unstable_threshold_as_scoring():
     # 边界：极差 == 阈值时**不算**不稳（代码用 >，不是 >=）
     assert ev_api.human_review(_pick(benefit_spread=mapping.UNSTABLE_SPREAD)) == ""
     assert "位次不稳" in ev_api.human_review(_pick(benefit_spread=mapping.UNSTABLE_SPREAD + 0.1))
+
+
+# ---------- 事件门（精简版：只有重大/突发才推，2026-12-24） ----------
+# autouse 把 EVENT_GATE_OFF=1（旧测试测链路），门测试必须显式开门——
+# 这正是"开关要制造反例"的纪律：测"读到了"要跑开和关两种。
+
+def _gate_on(monkeypatch):
+    monkeypatch.delenv("EVENT_GATE_OFF", raising=False)
+
+
+def test_gate_passes_major_and_blocks_minor(monkeypatch):
+    from src.event.mapping import gate_decide
+    _gate_on(monkeypatch)
+    sig = {"authority": "公司/媒体级", "money_yi": 3, "src_n": 1, "flash_n": 2, "board_n": 1}
+    assert gate_decide({"impact_tier": "重大", "buy_side": "某环节"}, sig)[0] is True
+    assert gate_decide({"impact_tier": "轻微", "buy_side": "x"}, sig)[0] is False
+    # 中等：非政策级+无钱 → 拦；政策级 → 放；≥100亿 → 放
+    assert gate_decide({"impact_tier": "中等", "buy_side": "x"}, sig)[0] is False
+    assert gate_decide({"impact_tier": "中等", "buy_side": "x"},
+                       dict(sig, authority="政策级"))[0] is True
+    assert gate_decide({"impact_tier": "中等", "buy_side": "x"},
+                       dict(sig, money_yi=150))[0] is True
+
+
+def test_gate_missing_tier_blocks_not_defaults_open(monkeypatch):
+    """"取不到档位"必须拦。默认放行=把 LLM 故障变成放行后门。"""
+    from src.event.mapping import gate_decide
+    _gate_on(monkeypatch)
+    ok, why = gate_decide({"impact_tier": ""}, {"authority": "x", "money_yi": 0})
+    assert ok is False and "unknown" in why
+
+
+def test_gate_blocks_victim_only_events(monkeypatch):
+    """无可买一侧的事件不该推买入卡（哪怕档位是重大）。"""
+    from src.event.mapping import gate_decide
+    _gate_on(monkeypatch)
+    ok, why = gate_decide({"impact_tier": "重大", "buy_side": "none"},
+                          {"authority": "政策级", "money_yi": 0})
+    assert ok is False and "buy_side" in why
+
+
+def test_gate_off_env_restores_old_behavior(monkeypatch):
+    """回退路必须真实存在：EVENT_GATE_OFF=1 时一律放行。"""
+    from src.event.mapping import gate_decide
+    monkeypatch.setenv("EVENT_GATE_OFF", "1")
+    assert gate_decide({"impact_tier": "轻微"}, {})[0] is True
+
+
+def test_money_signal_scale_and_currency():
+    from src.event.mapping import event_signals
+    s = event_signals({"event_summary": "某部下发文件"}, [{"content": "规模 1.2万亿美元"}], [])
+    assert s["money_yi"] >= 80000        # 万亿×美元×7
+    s2 = event_signals({"event_summary": "公司签框架协议"}, [{"content": "金额 8亿元"}], [])
+    assert 0 < s2["money_yi"] < 100
+    s3 = event_signals({"event_summary": "国务院部署"}, [], [])
+    assert s3["authority"] == "政策级"
+
+
+def test_screen_quiet_chain_skips_scoring_and_carries_price_anchor(monkeypatch):
+    """被挡事件的裁剪链：打分必须没跑（省钱），但 code+px 锚必须在（闭环）。"""
+    from src.event import mapping
+    _gate_on(monkeypatch)
+    calls = {"score": 0}
+
+    def fake_score(*a, **k):
+        calls["score"] += 1
+        return [], ""
+    monkeypatch.setattr(mapping, "score", fake_score)
+    monkeypatch.setattr(mapping, "ground", lambda c, warn=None: (c, 0))
+    monkeypatch.setattr(mapping, "coarse_filter", lambda e, c, warn=None, budget=None: c[:5])
+    monkeypatch.setattr(mapping, "locate_protagonists", lambda x, warn=None: [])
+    monkeypatch.setattr(mapping, "nominate",
+                        lambda e: [{"code": f"60000{i}", "name": f"甲{i}"} for i in range(5)])
+    monkeypatch.setattr(mapping, "ground_nominees",
+                        lambda n, warn=None: n)
+    monkeypatch.setattr(mapping, "load_concept_map", lambda warn=None: None)
+    monkeypatch.setattr(mapping, "_sina_fallback", lambda warn=None: None)
+    import src.event.valuation as val
+    monkeypatch.setattr(val, "fetch_valuation",
+                        lambda codes, warn=None: {"600001": {"price": 10.5, "mcap_yi": 800}})
+    ev = {"event_summary": "行业协会开座谈会", "impact_tier": "轻微", "buy_side": "x",
+          "news_items": [{"source": "财联社", "title": "协会座谈", "content": "无金额"}]}
+    res = mapping.screen(ev, top=5, min_cands=8, warn=lambda m: None)  # 0 会绕过提名兜底→池空
+    assert res.get("gate") == "quiet"
+    assert calls["score"] == 0, "被挡事件仍跑了打分——C1 的省钱结论就是假的"
+    assert res["quiet_cands"], "观察队列为空"
+    assert any(c["px"] is not None for c in res["quiet_cands"]), "观察队列缺价格锚（blocked 臂会是空的）"
+
+
+def test_probe_quiet_flips_to_next_rank(monkeypatch, tmp_path):
+    """门拦下 → 翻下一个候选，不推卡也不整轮放弃。"""
+    from src.event import api
+    _gate_on(monkeypatch)
+    news = [{"source": "s", "title": "t", "content": "c"}]
+    monkeypatch.setattr(api, "fetch_news", lambda h, w: news)
+    ev = {"event_summary": "轻微事件", "impact_tier": "轻微", "buy_side": "x",
+          "news_items": news}
+    monkeypatch.setattr(api, "adjudicate", lambda n, r, x=None: dict(ev))
+    seen = []
+    monkeypatch.setattr(api, "mapping_screen",
+                        lambda e, top, min_cands, warn: seen.append(1) or
+                        {"gate": "quiet", "gate_why": "轻微影响", "signals": {},
+                         "quiet_cands": [], "picks": []})
+    qf = tmp_path / "event_quiet.jsonl"   # 真名（_quiet_path 固定 event_quiet.jsonl）
+    monkeypatch.setenv("EVENT_TELEMETRY_PATH", str(tmp_path / "picks.jsonl"))
+    out = api.run_event_probe(hours=6, top=5, max_ranks=2, warn=lambda m: None,
+                              is_pushed=lambda e: False)
+    assert out is None and len(seen) == 2, "quiet 没有翻下一个排名"
+    assert qf.exists() and "轻微" in qf.read_text(), "观察队列没落盘"
+
+
+def test_main_quiet_does_not_fall_back_to_watchlist():
+    """接线守卫：main.py 必须显式处理 gate==quiet 并静默退出（source 级断言）。
+    回退常规清单 = 把事件卡过载换成清单过载，用户痛点没解决（审核必改#3）。"""
+    import pathlib as _pl
+    src = (_pl.Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
+    assert "event_ctx.get('gate') == 'quiet'" in src

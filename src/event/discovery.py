@@ -187,11 +187,18 @@ ADJUDICATE_PROMPT = """以下是多源（财联社/东财/同花顺/富途）合
   供给收缩方、配额或指标持有者、受损方的上游转单者；
   实在一个都没有就填 none（填 none 就别硬编故事）",
 "priced_tier":"未定价|初步定价|充分定价",
+"impact_tier":"重大|中等|轻微",
+"is_sudden":true,
+"gate_why":"≤40字：判大/判小的具体依据（哪个主体、多大金额、几条源）",
 "sector_keywords":["3-6个中文板块或产业关键词，要具体如'固态电池'而非'新能源'"],
 "protagonists":["新闻里点名的A股公司中文名（只写A股，没有就空数组）"],
 "tradeability":0到100整数,
 "why":"一句话排序理由"}}
 
+impact_tier rubric（不许自由心证）：
+重大=央行/国常会/中美级政策、行业级禁令或关税、万亿级订单；
+中等=部委文件、指数级资金、百亿美元级订单或事故、十亿级龙头业绩；
+轻微=行业协会、研报观点、公司常规公告、无金额无主体的概念蹭边。
 priced_tier 锚点：未定价=刚发布、市场尚未发酵；初步定价=已发酵约半日到一日；
 充分定价=已发酵多日或利好已明确兑现（此时不得再用「刚出」理由加分）。
 direction=多空分化 用于「A类公司受益同时B类公司受损」的事件（如出口管制：海外链受损、国产替代受益），两个 why 都必须写。"""
@@ -253,6 +260,12 @@ def adjudicate(news: List[dict], rank: int = 1,
             out[k] = []
     # buy_side 缺失 ≠ 没有可买一侧：老模型/超时截断都会没这个键。
     # 缺失按"未知"处理（照常跑映射），只有模型明确写 none 才走无可买方向分支。
+    # gate 字段归一化：impact_tier 只认三档，其它一律 ""（门会按 unknown 拦，
+    # 不默认放行——"没测到"≠"没影响"，也不许让取不到变成放行后门）。
+    if out.get("impact_tier") not in ("重大", "中等", "轻微"):
+        out["impact_tier"] = ""
+    out["is_sudden"] = bool(out.get("is_sudden"))
+    out["gate_why"] = str(out.get("gate_why", "") or "")[:80]
     if not isinstance(out.get("buy_side"), str):
         out["buy_side"] = "" if out.get("buy_side") is None else str(out.get("buy_side"))
     if not out.get("event_summary"):

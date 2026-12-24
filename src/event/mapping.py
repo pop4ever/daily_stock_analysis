@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional, Tuple
@@ -712,6 +714,68 @@ def deep_dive(event: dict, picks: List[dict], warn: Callable[[str], None] = prin
             "tags": tags, "falsify": falsify}
 
 
+IMPACT_TIERS = ("重大", "中等", "轻微")
+_POLICY_RE = re.compile(
+    "国务院|国常会|央行|人民银行|证监会|交易所|发改委|工信部|商务部|财政部|"
+    "科技部|市场监管|医保局|金融监管|国资委")
+_MONEY_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(万亿|亿)(元|美元|usd|yuan)?", re.I)
+
+
+def event_signals(event: dict, news_items: List[dict],
+                  boards: List[str]) -> dict:
+    """门的可算信号（纯函数、零 LLM）。
+
+    src_n/flash_n **只供升级复查与复盘**，不进推送判据——审核判定它们是半循环指标：
+    媒体多源跟进多发生在股价已动之后，且源只有 4 个，"翻倍"多半是噪声。
+    """
+    txt = (event.get("event_summary") or "") + " " + str(event.get("keywords") or "")
+    body = " ".join((n.get("title") or "") + " " + (n.get("content") or "")[:400]
+                    for n in news_items[:40])
+    money_yi = 0.0
+    for num, unit, cur in _MONEY_RE.findall(txt + " " + body):
+        v = float(num) * (1e4 if unit == "万亿" else 1.0)
+        if cur and ("美" in cur or cur.lower() == "usd"):   # 美元粗换算（汇率 7，只为分档）
+            v *= 7.0
+        money_yi = max(money_yi, v)
+    return {
+        "authority": "政策级" if _POLICY_RE.search(txt + " " + body) else "公司/媒体级",
+        "money_yi": round(money_yi, 1),
+        "src_n": len({(n.get("source") or "").strip() for n in news_items if n.get("source")}),
+        "flash_n": len(news_items),
+        "board_n": len(boards),
+    }
+
+
+def gate_decide(event: dict, sig: dict) -> tuple:
+    """事件门（精简版核心）。返回 (放行?, 一句话理由)。判据（计划 §7.2），全部 AND：
+
+      重大 → 放；中等 且（政策级 或 金额≥100亿）→ 放；
+      轻微 / 档位缺失 → 拦（缺失按 unknown 拦，**不默认放行**——"没测到"≠"没影响"）；
+      无可买一侧（buy_side=none）→ 拦（该走避开清单，不是买入卡）。
+
+    不用连续分：实测同一事件 0-100 三轮给 30/10/20，连续分配阈值必然跨轮抖动（§7.1⑤）。
+    is_sudden 只记录不作硬条件（§7.2 收敛后的判据里没有它）。
+    回退路：EVENT_GATE_OFF=1 恢复"每个新事件都推"的旧行为（必须保留这条）。
+    """
+    if os.environ.get("EVENT_GATE_OFF", "") == "1":
+        return True, "门关闭（EVENT_GATE_OFF=1，旧行为）"
+    tier = str(event.get("impact_tier") or "")
+    buy = str(event.get("buy_side") or "").strip().lower()
+    if buy in ("none", "无", "没有", "无可买", "no buyable"):
+        return False, "无可买一侧（buy_side=none）→ 应走避开清单而非买入卡"
+    if tier == "重大":
+        return True, "重大影响"
+    if tier == "中等":
+        if sig.get("authority") == "政策级":
+            return True, "中等影响＋政策级主体"
+        if float(sig.get("money_yi") or 0) >= 100:
+            return True, "中等影响＋金额 %.0f 亿" % float(sig["money_yi"])
+        return False, "中等但非政策级、金额不足 100 亿"
+    if not tier:
+        return False, "影响档位未取到（unknown → 拦截，不默认放行）"
+    return False, "轻微影响"
+
+
 def screen(event: dict, top: int = 5, min_cands: int = 8,
            warn: Callable[[str], None] = print) -> dict:
     """对单个事件跑完段2。返回 {source, boards, picks, prots_missing, ...}。"""
@@ -757,6 +821,30 @@ def screen(event: dict, top: int = 5, min_cands: int = 8,
 
     cands = coarse_filter(event, cands, warn=warn, budget=budget)
     cands, misses = ground(cands, warn=warn)
+    # ── 事件门（精简版）：非重大/突发不进打分。打分（3×采样）+复核+深挖是最贵的一段，
+    #    门必须在这里——放在 Top-N 之后只是"不推"，钱一分不省（审核必改#1/C1）。
+    #    被挡事件走**裁剪链**（上面的接地+下面的估值锚就是全部），落观察队列。
+    #    没有 code+px 锚，"被挡的后来涨没涨"这个反馈闭环就永远是空的。
+    sig = event_signals(event, (event.get("news_items") or []), boards)
+    go, gate_why = gate_decide(event, sig)
+    if not go:
+        warn(f"[event] 门控=拦截 {gate_why}｜tier={event.get('impact_tier') or 'unknown'}"
+             f"｜{sig['authority']}｜金额≈{sig['money_yi']}亿｜源{sig['src_n']}｜板{sig['board_n']}")
+        vq = {}
+        try:
+            from src.event.valuation import fetch_valuation as _fv
+            vq = _fv([c["code"] for c in cands[:15]], warn=warn) or {}
+        except Exception as exc:  # noqa: BLE001 观察队列缺估值锚只算降级，不算失败
+            warn(f"观察队列估值锚取不到（该批后验校准将不可用）: {type(exc).__name__}")
+        return {"gate": "quiet", "gate_why": gate_why, "signals": sig,
+                "source": src_label, "boards": boards, "picks": [], "avoid": [],
+                "dropped_valuation": [], "prots_missing": 0,
+                "quiet_cands": [{"code": c.get("code"), "name": c.get("name"),
+                                 "px": (vq.get(c.get("code")) or {}).get("price"),
+                                 "mcap_yi": (vq.get(c.get("code")) or {}).get("mcap_yi"),
+                                 "pe_ttm": (vq.get(c.get("code")) or {}).get("pe_ttm")}
+                                for c in cands[:15]]}
+    warn(f"[event] 门控=放行 tier={event.get('impact_tier')}｜{gate_why}")
     if misses > 15:
         warn(f"主营补拉 {misses} 次（THS 逐只 HTTP，正常范围）")
 

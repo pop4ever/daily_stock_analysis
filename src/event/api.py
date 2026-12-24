@@ -37,7 +37,37 @@ def run_event_screen(hours: int = 6, top: int = 5, rank: int = 1,
         warn(f"事件映射失败: {type(e).__name__}: {e}"
              + (f" | raw: {raw}" if raw else ""))
         return None
+    if res.get("gate") == "quiet":
+        _record_quiet(event, res, warn)
+        return {"gate": "quiet", "event": event, "screen": res}
     return _finish_event(event, res, warn)
+
+
+def _quiet_path() -> str:
+    """观察队列文件与台账同目录（EVENT_TELEMETRY_PATH 的 dirname）。"""
+    import os
+    base = os.environ.get("EVENT_TELEMETRY_PATH") or os.path.expanduser(
+        "~/dsa-data/event_picks.jsonl")
+    return os.path.join(os.path.dirname(base), "event_quiet.jsonl")
+
+
+def _record_quiet(event: dict, res: dict, warn=print) -> None:
+    """被挡事件全量落观察队列。必须带 code+px 锚，否则后验校准的 blocked 臂是空的。"""
+    import json as _json
+    from datetime import datetime
+    rec = {"recorded_at": datetime.now().isoformat(timespec="seconds"),
+           "event_summary": event.get("event_summary", ""),
+           "impact_tier": event.get("impact_tier", "") or "unknown",
+           "is_sudden": bool(event.get("is_sudden")),
+           "gate_why": event.get("gate_why", ""), "gate_decision": res.get("gate_why", ""),
+           "signals": res.get("signals") or {},
+           "buy_side": str(event.get("buy_side", ""))[:200],
+           "cands": res.get("quiet_cands") or []}
+    try:
+        with open(_quiet_path(), "a", encoding="utf-8") as f:
+            f.write(_json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        warn(f"观察队列写入失败（不影响本轮）: {exc}")
 
 
 def run_event_probe(hours: int = 6, top: int = 5, max_ranks: int = 3,
@@ -76,6 +106,12 @@ def run_event_probe(hours: int = 6, top: int = 5, max_ranks: int = 3,
             warn(f"事件映射失败: {type(e).__name__}: {e}"
                  + (f" | raw: {raw}" if raw else ""))
             return None
+        if res.get("gate") == "quiet":
+            # 被门挡下：落观察队列（含候选+价格锚），继续看下一个排名——
+            # 不是"整轮放弃"，更不是"推一张精简卡"（用户痛点就是打断次数）。
+            _record_quiet(event, res, warn)
+            excludes.append(event.get("event_summary", ""))
+            continue
         # 第五层：措辞换了、关键词也可能换了，但入选的是同一批票（实测 4/5 相同）→
         # 不重复推，翻下一个排名
         from .state import codes_repeat
